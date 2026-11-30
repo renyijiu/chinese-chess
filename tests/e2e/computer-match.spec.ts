@@ -106,7 +106,7 @@ async function forceNextDie(page: Page, dieResult: 1 | 2 | 3 | 4 | 5 | 6) {
     Crypto.prototype.getRandomValues = function getRandomValues<T extends ArrayBufferView | null>(
       array: T,
     ): T {
-      if (first && array instanceof Uint8Array) {
+      if (first && array instanceof Uint8Array && array.byteLength === 1) {
         first = false;
         array.fill(value - 1);
         return array as T;
