@@ -62,7 +62,7 @@ export interface OnlineMatchSessionOptions {
   readonly createId: () => string;
 }
 
-const EMPTY_COORDINATOR_SNAPSHOT: OnlineMatchCoordinatorSnapshot | null = null;
+const INVALID_PHASE: OnlineCoordinatorActionResult = { ok: false, reason: "invalid-phase" };
 
 /**
  * Browser-facing facade for one manual-signaling attempt. SDP/ICE state lives
@@ -87,16 +87,16 @@ export class OnlineMatchSession {
 
   constructor(options: OnlineMatchSessionOptions) {
     this.#options = options;
+    const { role, sessionId, pairingId, matchId, localPeerId, intent, remotePeerId } =
+      options.identity;
     const identity: PeerSessionIdentity = {
-      role: options.identity.role,
-      sessionId: options.identity.sessionId,
-      pairingId: options.identity.pairingId,
-      matchId: options.identity.matchId,
-      localPeerId: options.identity.localPeerId,
-      intent: options.identity.intent,
-      ...(options.identity.remotePeerId === undefined
-        ? {}
-        : { remotePeerId: options.identity.remotePeerId }),
+      role,
+      sessionId,
+      pairingId,
+      matchId,
+      localPeerId,
+      intent,
+      ...(remotePeerId === undefined ? {} : { remotePeerId }),
     };
     this.#peer = new PeerSession({
       identity,
@@ -109,7 +109,7 @@ export class OnlineMatchSession {
     });
     this.#snapshot = Object.freeze({
       peer: this.#peer.getSnapshot(),
-      coordinator: EMPTY_COORDINATOR_SNAPSHOT,
+      coordinator: null,
       outboundSignal: null,
       identity: null,
       error: null,
@@ -142,83 +142,51 @@ export class OnlineMatchSession {
     return () => this.#subscribers.delete(listener);
   }
 
-  async createOffer(): Promise<string> {
-    try {
+  createOffer(): Promise<string> {
+    return this.#runSignaling(async () => {
       const signal = await this.#peer.createOffer();
       this.#publish({ outboundSignal: signal, error: null });
       return signal;
-    } catch (error) {
-      this.#publish({ error: error instanceof Error ? error.message : "signaling-error" });
-      throw error;
-    }
+    });
   }
 
-  async acceptOffer(frame: string): Promise<string> {
-    try {
+  acceptOffer(frame: string): Promise<string> {
+    return this.#runSignaling(async () => {
       const signal = await this.#peer.acceptOffer(frame);
       await this.#bindCoordinator();
       this.#publish({ outboundSignal: signal, error: null });
       return signal;
-    } catch (error) {
-      this.#publish({ error: error instanceof Error ? error.message : "signaling-error" });
-      throw error;
-    }
+    });
   }
 
-  async acceptAnswer(frame: string): Promise<void> {
-    try {
+  acceptAnswer(frame: string): Promise<void> {
+    return this.#runSignaling(async () => {
       await this.#peer.acceptAnswer(frame);
       await this.#bindCoordinator();
       this.#publish({ outboundSignal: null, error: null });
-    } catch (error) {
-      this.#publish({ error: error instanceof Error ? error.message : "signaling-error" });
-      throw error;
-    }
+    });
   }
 
-  setLocalReady(): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.setLocalReady() ?? Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  setLocalReady = (): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.setLocalReady());
 
-  submitLocalMove(command: MoveCommand): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.submitLocalMove(command) ??
-      Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  submitLocalMove = (command: MoveCommand): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.submitLocalMove(command));
 
-  submitLocalResign(): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.submitLocalResign() ??
-      Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  submitLocalResign = (): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.submitLocalResign());
 
-  requestRematch(): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.requestRematch() ?? Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  requestRematch = (): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.requestRematch());
 
-  acceptRematch(): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.acceptRematch() ?? Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  acceptRematch = (): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.acceptRematch());
 
-  declineRematch(): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.declineRematch() ?? Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  declineRematch = (): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.declineRematch());
 
-  cancelRematch(): Promise<OnlineCoordinatorActionResult> {
-    return (
-      this.#coordinator?.cancelRematch() ?? Promise.resolve({ ok: false, reason: "invalid-phase" })
-    );
-  }
+  cancelRematch = (): Promise<OnlineCoordinatorActionResult> =>
+    this.#delegate((coordinator) => coordinator.cancelRematch());
 
   setVisible(visible: boolean): Promise<void> {
     return this.#coordinator?.setVisible(visible) ?? Promise.resolve();
@@ -229,31 +197,58 @@ export class OnlineMatchSession {
     this.#disposed = true;
     this.#unsubscribePeer?.();
     this.#unsubscribePeer = null;
-    this.#unsubscribeCoordinator?.();
-    this.#unsubscribeCoordinator = null;
-    this.#coordinator?.dispose();
-    this.#coordinator = null;
+    this.#teardownCoordinator();
     this.#peer.dispose();
     this.#earlyFrames.length = 0;
     this.#nextMatchFrames.length = 0;
     this.#subscribers.clear();
   }
 
+  #delegate(
+    action: (coordinator: OnlineMatchCoordinator) => Promise<OnlineCoordinatorActionResult>,
+  ): Promise<OnlineCoordinatorActionResult> {
+    return this.#coordinator ? action(this.#coordinator) : Promise.resolve(INVALID_PHASE);
+  }
+
+  async #runSignaling<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      this.#publish({ error: error instanceof Error ? error.message : "signaling-error" });
+      throw error;
+    }
+  }
+
+  #teardownCoordinator(): void {
+    this.#unsubscribeCoordinator?.();
+    this.#unsubscribeCoordinator = null;
+    this.#coordinator?.dispose();
+    this.#coordinator = null;
+  }
+
   async #bindCoordinator(): Promise<void> {
     if (this.#disposed || this.#coordinator) return;
     const remotePeerId = this.#peer.getRemotePeerId();
     if (!remotePeerId) throw new Error("remote-peer-missing");
-    const role = this.#options.identity.role;
-    const rematchIndex = this.#options.identity.rematchIndex ?? 0;
+    const {
+      role,
+      rematchIndex = 0,
+      localSide,
+      pairingId,
+      sessionId,
+      matchId,
+      localPeerId,
+      intent,
+    } = this.#options.identity;
     const identity: BoundOnlineMatchIdentity = {
-      pairingId: this.#options.identity.pairingId,
-      sessionId: this.#options.identity.sessionId,
-      matchId: this.#options.identity.matchId,
-      localPeerId: this.#options.identity.localPeerId,
+      pairingId,
+      sessionId,
+      matchId,
+      localPeerId,
       remotePeerId,
       signalingRole: role,
-      localSide: this.#options.identity.localSide ?? onlineSideForRematch(rematchIndex, role),
-      intent: this.#options.identity.intent,
+      localSide: localSide ?? onlineSideForRematch(rematchIndex, role),
+      intent,
       rematchIndex,
     };
     if (!(await this.#options.bindMatch(identity))) throw new Error("match-bind-failed");
@@ -282,8 +277,9 @@ export class OnlineMatchSession {
     this.#coordinatorStarted = false;
     this.#unsubscribeCoordinator = coordinator.subscribe((snapshot) => {
       this.#publish({ coordinator: snapshot });
-      const proposal = snapshot.rematch.agreedProposal;
-      if (proposal) void this.#rotateCoordinator(proposal);
+      if (snapshot.rematch.agreedProposal) {
+        void this.#rotateCoordinator(snapshot.rematch.agreedProposal);
+      }
     });
     this.#publish({ identity, coordinator: coordinator.getSnapshot() });
   }
@@ -295,22 +291,19 @@ export class OnlineMatchSession {
       this.#coordinatorStarted ||
       this.#disposed ||
       this.#peer.getSnapshot().phase !== "open"
-    )
+    ) {
       return;
+    }
     this.#coordinatorStarted = true;
     const result = await coordinator.start();
     if (!result.ok) {
       this.#publish({ error: `coordinator-${result.reason}` });
       return;
     }
-    for (const frame of this.#earlyFrames.splice(0)) {
-      this.#routeFrame(frame);
-    }
+    for (const frame of this.#earlyFrames.splice(0)) this.#routeFrame(frame);
     if (this.#expectedNextMatchId === this.#coordinatorIdentity?.matchId) {
       this.#expectedNextMatchId = null;
-      for (const frame of this.#nextMatchFrames.splice(0)) {
-        await coordinator.handleFrame(frame);
-      }
+      for (const frame of this.#nextMatchFrames.splice(0)) await coordinator.handleFrame(frame);
     }
   }
 
@@ -323,33 +316,22 @@ export class OnlineMatchSession {
       return;
     }
     const decoded = decodeOnlineMessageV1(frame);
-    if (!decoded.ok) {
+    if (!decoded.ok || decoded.value.matchId === identity.matchId) {
       void coordinator.handleFrame(frame);
       return;
     }
-    const matchId = decoded.value.matchId;
-    if (matchId === identity.matchId) {
-      void coordinator.handleFrame(frame);
-      return;
-    }
-    if (matchId === this.#expectedNextMatchId) {
+    if (decoded.value.matchId === this.#expectedNextMatchId) {
       if (this.#nextMatchFrames.length < 32) this.#nextMatchFrames.push(frame);
       return;
     }
-    // A reliable channel can still contain frames queued by the retired
-    // coordinator. They must never reach the new match state.
-    if (this.#retiredMatchIds.has(matchId)) return;
-    // Any other match identity is a protocol violation. Let the coordinator
-    // apply its normal fatal identity handling instead of silently accepting
-    // an unbounded set of unrelated frames.
+    if (this.#retiredMatchIds.has(decoded.value.matchId)) return;
     void coordinator.handleFrame(frame);
   }
 
   async #rotateCoordinator(proposal: OnlineRematchProposal): Promise<void> {
     if (this.#disposed || this.#rotatingProposalId === proposal.proposalId) return;
     const previousIdentity = this.#coordinatorIdentity;
-    const previousCoordinator = this.#coordinator;
-    if (!previousIdentity || !previousCoordinator) return;
+    if (!previousIdentity || !this.#coordinator) return;
     this.#rotatingProposalId = proposal.proposalId;
     this.#expectedNextMatchId = proposal.nextMatchId;
     this.#publish({ rotatingToMatchId: proposal.nextMatchId, error: null });
@@ -380,17 +362,13 @@ export class OnlineMatchSession {
       return;
     }
 
-    this.#unsubscribeCoordinator?.();
-    this.#unsubscribeCoordinator = null;
-    previousCoordinator.dispose();
+    this.#teardownCoordinator();
     this.#retiredMatchIds.add(previousIdentity.matchId);
     this.#installCoordinator(identity);
-    const replacementCoordinator = this.#coordinator;
-    if (replacementCoordinator && this.#peer.getSnapshot().phase !== "open") {
-      await replacementCoordinator.setTransportAvailable(false);
-    }
+    const isOpen = this.#peer.getSnapshot().phase === "open";
+    if (this.#coordinator && !isOpen) await this.#coordinator.setTransportAvailable(false);
     this.#publish({ rotatingToMatchId: null, error: null, reconnectRequired: false });
-    if (this.#peer.getSnapshot().phase === "open") await this.#startCoordinator();
+    if (isOpen) await this.#startCoordinator();
     this.#rotatingProposalId = null;
   }
 

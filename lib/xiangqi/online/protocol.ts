@@ -82,6 +82,7 @@ const MESSAGE_KEYS = {
 } as const;
 
 const FEATURES = new Set<OnlineFeatureV1>(["snapshot-v1", "rematch-v1"]);
+const REMATCH_ACTIONS = new Set(["request", "accept", "decline", "cancel"]);
 const ERROR_CODES = new Set<OnlineErrorCodeV1>([
   "invalid-message",
   "unsupported-version",
@@ -97,58 +98,54 @@ const ERROR_CODES = new Set<OnlineErrorCodeV1>([
   "rate-limit",
   "recovery-conflict",
 ]);
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export type OnlineWireFrame = string | Uint8Array | ArrayBuffer;
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-export function hasExactKeys(
+export const hasExactKeys = (
   value: Record<string, unknown>,
   expected: ReadonlyArray<string>,
-): boolean {
-  const actual = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return (
-    actual.length === sortedExpected.length &&
-    actual.every((key, index) => key === sortedExpected[index])
-  );
-}
+): boolean =>
+  Object.keys(value).length === expected.length &&
+  expected.every((key) => Object.hasOwn(value, key));
 
-export function isBoundedId(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 128;
-}
+export const isBoundedId = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0 && value.length <= 128;
 
-export function isSafeNonnegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
+export const isSafeNonnegativeInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-export function isPositionHash(value: unknown): value is string {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-}
+export const isPositionHash = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-function isSide(value: unknown): value is Side {
-  return value === "red" || value === "black";
-}
-
-function failure<T>(code: WireCodecErrorCode): WireCodecResult<T> {
-  return { ok: false, error: { code } };
-}
+const isSide = (value: unknown): value is Side => value === "red" || value === "black";
+const failure = <T>(code: WireCodecErrorCode): WireCodecResult<T> => ({
+  ok: false,
+  error: { code },
+});
+const hasRevHash = (
+  value: Record<string, unknown>,
+  revKey = "revision",
+  hashKey = "positionHash",
+): boolean => isSafeNonnegativeInteger(value[revKey]) && isPositionHash(value[hashKey]);
 
 export function decodeUtf8Frame(
   frame: OnlineWireFrame,
   maximumBytes: number,
 ): WireCodecResult<string> {
   if (typeof frame === "string") {
-    if (new TextEncoder().encode(frame).byteLength > maximumBytes) return failure("size");
-    return { ok: true, value: frame };
+    return TEXT_ENCODER.encode(frame).byteLength > maximumBytes
+      ? failure("size")
+      : { ok: true, value: frame };
   }
-
   const bytes = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
   if (bytes.byteLength > maximumBytes) return failure("size");
   try {
-    return { ok: true, value: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+    return { ok: true, value: TEXT_DECODER.decode(bytes) };
   } catch {
     return failure("encoding");
   }
@@ -170,17 +167,6 @@ function decodeMove(value: unknown): MovePayloadV1 | null {
   return from && to ? { type: "move", from, to } : null;
 }
 
-function hasValidIdentity(value: Record<string, unknown>): boolean {
-  return (
-    isBoundedId(value.pairingId) &&
-    isBoundedId(value.sessionId) &&
-    isBoundedId(value.matchId) &&
-    isBoundedId(value.senderPeerId) &&
-    isSafeNonnegativeInteger(value.seq) &&
-    value.seq >= 1
-  );
-}
-
 function hasCanonicalFeatures(value: unknown): value is ReadonlyArray<OnlineFeatureV1> {
   if (!Array.isArray(value) || value.length > FEATURES.size) return false;
   let previous = "";
@@ -197,18 +183,11 @@ function hasCanonicalFeatures(value: unknown): value is ReadonlyArray<OnlineFeat
   return true;
 }
 
-function isBoundedReason(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 128;
-}
-
-function hasNextRevision(expectedRevision: unknown, afterRevision: unknown): boolean {
-  return (
-    isSafeNonnegativeInteger(expectedRevision) &&
-    isSafeNonnegativeInteger(afterRevision) &&
-    expectedRevision < Number.MAX_SAFE_INTEGER &&
-    afterRevision === expectedRevision + 1
-  );
-}
+const hasNextRevision = (expectedRevision: unknown, afterRevision: unknown): boolean =>
+  isSafeNonnegativeInteger(expectedRevision) &&
+  isSafeNonnegativeInteger(afterRevision) &&
+  expectedRevision < Number.MAX_SAFE_INTEGER &&
+  afterRevision === expectedRevision + 1;
 
 export function decodeOnlineMessageValueV1(value: unknown): WireCodecResult<OnlineMessageV1> {
   if (!isRecord(value)) return failure("schema");
@@ -216,7 +195,12 @@ export function decodeOnlineMessageValueV1(value: unknown): WireCodecResult<Onli
   if (
     value.v !== ONLINE_PROTOCOL_VERSION ||
     typeof value.type !== "string" ||
-    !hasValidIdentity(value)
+    !isBoundedId(value.pairingId) ||
+    !isBoundedId(value.sessionId) ||
+    !isBoundedId(value.matchId) ||
+    !isBoundedId(value.senderPeerId) ||
+    !isSafeNonnegativeInteger(value.seq) ||
+    value.seq < 1
   ) {
     return failure("schema");
   }
@@ -231,15 +215,11 @@ export function decodeOnlineMessageValueV1(value: unknown): WireCodecResult<Onli
         isSide(value.side) &&
         value.gameSchemaVersion === XIANGQI_SCHEMA_VERSION &&
         value.ruleset === POPULAR_RULESET_ID &&
-        isSafeNonnegativeInteger(value.revision) &&
-        isPositionHash(value.positionHash) &&
+        hasRevHash(value) &&
         hasCanonicalFeatures(value.features);
       break;
     case "ready":
-      valid =
-        hasExactKeys(value, MESSAGE_KEYS.ready) &&
-        isSafeNonnegativeInteger(value.revision) &&
-        isPositionHash(value.positionHash);
+      valid = hasExactKeys(value, MESSAGE_KEYS.ready) && hasRevHash(value);
       break;
     case "command":
       valid =
@@ -257,23 +237,20 @@ export function decodeOnlineMessageValueV1(value: unknown): WireCodecResult<Onli
         isBoundedId(value.ackedMessageId) &&
         isSafeNonnegativeInteger(value.ackedSeq) &&
         (value.status === "applied" || value.status === "duplicate") &&
-        isSafeNonnegativeInteger(value.revision) &&
-        isPositionHash(value.positionHash);
+        hasRevHash(value);
       break;
     case "snapshot-request":
       valid =
         hasExactKeys(value, MESSAGE_KEYS["snapshot-request"]) &&
         isBoundedId(value.requestId) &&
-        isBoundedReason(value.reason) &&
-        isSafeNonnegativeInteger(value.knownRevision) &&
-        isPositionHash(value.knownHash);
+        isBoundedId(value.reason) &&
+        hasRevHash(value, "knownRevision", "knownHash");
       break;
     case "snapshot":
       valid =
         hasExactKeys(value, MESSAGE_KEYS.snapshot) &&
         isBoundedId(value.requestId) &&
-        isSafeNonnegativeInteger(value.revision) &&
-        isPositionHash(value.positionHash) &&
+        hasRevHash(value) &&
         typeof value.serializedGame === "string" &&
         value.serializedGame.length > 0;
       break;
@@ -283,41 +260,34 @@ export function decodeOnlineMessageValueV1(value: unknown): WireCodecResult<Onli
         hasExactKeys(value, MESSAGE_KEYS[value.type]) &&
         isBoundedId(value.nonce) &&
         (value.purpose === "heartbeat" || value.purpose === "revalidation") &&
-        isSafeNonnegativeInteger(value.revision) &&
-        isPositionHash(value.positionHash);
+        hasRevHash(value);
       break;
     case "resign":
-      if (value.action === "request") {
-        valid =
-          hasExactKeys(value, MESSAGE_KEYS["resign-request"]) &&
-          isBoundedId(value.proposalId) &&
-          isSide(value.resigningSide) &&
-          isSafeNonnegativeInteger(value.knownRevision) &&
-          isPositionHash(value.knownHash);
-      } else if (value.action === "commit") {
-        valid =
-          hasExactKeys(value, MESSAGE_KEYS["resign-commit"]) &&
-          isBoundedId(value.proposalId) &&
-          isBoundedId(value.commandId) &&
-          isSide(value.resigningSide) &&
-          hasNextRevision(value.expectedRevision, value.afterRevision) &&
-          isPositionHash(value.beforeHash) &&
-          isPositionHash(value.afterHash);
-      }
+      valid =
+        value.action === "request"
+          ? hasExactKeys(value, MESSAGE_KEYS["resign-request"]) &&
+            isBoundedId(value.proposalId) &&
+            isSide(value.resigningSide) &&
+            hasRevHash(value, "knownRevision", "knownHash")
+          : value.action === "commit" &&
+            hasExactKeys(value, MESSAGE_KEYS["resign-commit"]) &&
+            isBoundedId(value.proposalId) &&
+            isBoundedId(value.commandId) &&
+            isSide(value.resigningSide) &&
+            hasNextRevision(value.expectedRevision, value.afterRevision) &&
+            isPositionHash(value.beforeHash) &&
+            isPositionHash(value.afterHash);
       break;
     case "rematch":
       valid =
         hasExactKeys(value, MESSAGE_KEYS.rematch) &&
-        (value.action === "request" ||
-          value.action === "accept" ||
-          value.action === "decline" ||
-          value.action === "cancel") &&
+        typeof value.action === "string" &&
+        REMATCH_ACTIONS.has(value.action) &&
         isBoundedId(value.proposalId) &&
         isBoundedId(value.nextMatchId) &&
         isSafeNonnegativeInteger(value.nextRematchIndex) &&
         isSide(value.hostSide) &&
-        isSafeNonnegativeInteger(value.terminalRevision) &&
-        isPositionHash(value.terminalHash);
+        hasRevHash(value, "terminalRevision", "terminalHash");
       break;
     case "error":
       valid =
@@ -337,20 +307,16 @@ export function decodeOnlineMessageValueV1(value: unknown): WireCodecResult<Onli
 export function decodeOnlineMessageV1(frame: OnlineWireFrame): WireCodecResult<OnlineMessageV1> {
   const decoded = decodeUtf8Frame(frame, MAX_ONLINE_FRAME_BYTES);
   if (!decoded.ok) return decoded;
-
-  let value: unknown;
   try {
-    value = JSON.parse(decoded.value);
+    return decodeOnlineMessageValueV1(JSON.parse(decoded.value));
   } catch {
     return failure("json");
   }
-  return decodeOnlineMessageValueV1(value);
 }
 
 export function encodeOnlineMessageV1(value: unknown): WireCodecResult<string> {
   const validated = decodeOnlineMessageValueV1(value);
   if (!validated.ok) return validated;
-
   let frame: string;
   try {
     frame = JSON.stringify(validated.value);
@@ -358,6 +324,5 @@ export function encodeOnlineMessageV1(value: unknown): WireCodecResult<string> {
     return failure("schema");
   }
   const decoded = decodeOnlineMessageV1(frame);
-  if (!decoded.ok) return decoded;
-  return { ok: true, value: frame };
+  return decoded.ok ? { ok: true, value: frame } : decoded;
 }

@@ -11,7 +11,7 @@ import {
   type OpponentTier,
   type PositionDigest,
 } from "../../../lib/xiangqi/ai/index";
-import type { Side } from "../../../lib/xiangqi/index";
+import { sha256Hex, type Side } from "../../../lib/xiangqi/index";
 
 export type OpponentCoordinatorPhase =
   | "booting"
@@ -27,15 +27,11 @@ export type OpponentCoordinatorPhase =
   | "disposed";
 
 export type OpponentTurnToken = Readonly<
-  OpponentPositionIdentityV1 & {
-    positionStatus: "playing";
-  }
+  OpponentPositionIdentityV1 & { positionStatus: "playing" }
 >;
 
 export type OpponentCommitReceipt = Readonly<
-  OpponentTurnToken & {
-    status: "committed" | "rejected" | "superseded";
-  }
+  OpponentTurnToken & { status: "committed" | "rejected" | "superseded" }
 >;
 
 export type OpponentCandidateRelease = Readonly<{
@@ -128,45 +124,24 @@ const defaultTimers: OpponentCoordinatorTimers = {
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-function providerFailure(
+const providerFailure = (
   code: OpponentProviderFailure["code"],
   message: string,
-): OpponentProviderFailure {
-  return Object.freeze({ code, recoverable: true, message });
-}
+): OpponentProviderFailure => Object.freeze({ code, recoverable: true, message });
 
-function defaultFallback(tier: OpponentTier): OpponentTier | null {
-  return tier === "fairy-master" ? "lightweight-hard" : null;
-}
-
-async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function sameIdentity(left: OpponentIdentityV1, right: OpponentIdentityV1): boolean {
-  return (
-    left.matchId === right.matchId &&
-    left.generation === right.generation &&
-    left.requestId === right.requestId
-  );
-}
-
-function samePositionIdentity(
+const samePositionIdentity = (
   left: OpponentPositionIdentityV1,
   right: OpponentPositionIdentityV1,
-): boolean {
-  return (
-    sameIdentity(left, right) &&
-    left.positionRevision === right.positionRevision &&
-    left.positionFingerprint === right.positionFingerprint &&
-    left.sideToMove === right.sideToMove
-  );
-}
+): boolean =>
+  left.matchId === right.matchId &&
+  left.generation === right.generation &&
+  left.requestId === right.requestId &&
+  left.positionRevision === right.positionRevision &&
+  left.positionFingerprint === right.positionFingerprint &&
+  left.sideToMove === right.sideToMove;
 
-function freezeTurn(request: OpponentRequestV1): OpponentTurnToken {
-  return Object.freeze({
+const freezeTurn = (request: OpponentRequestV1): OpponentTurnToken =>
+  Object.freeze({
     matchId: request.matchId,
     generation: request.generation,
     requestId: request.requestId,
@@ -175,13 +150,11 @@ function freezeTurn(request: OpponentRequestV1): OpponentTurnToken {
     sideToMove: request.sideToMove,
     positionStatus: "playing" as const,
   });
-}
 
 export class OpponentCoordinator {
-  readonly #providerFactory: OpponentProviderFactory;
+  readonly #options: OpponentCoordinatorOptions;
   readonly #digest: PositionDigest;
   readonly #fallbackResolver: OpponentFallbackResolver;
-  readonly #onFallback?: OpponentCoordinatorOptions["onFallback"];
   readonly #stopGraceMs: number;
   readonly #searchTimeoutPaddingMs: number;
   readonly #timers: OpponentCoordinatorTimers;
@@ -203,10 +176,10 @@ export class OpponentCoordinator {
   #pendingStop: { provider: OpponentProvider } | null = null;
 
   constructor(options: OpponentCoordinatorOptions) {
-    this.#providerFactory = options.providerFactory;
-    this.#digest = options.digest ?? sha256;
-    this.#fallbackResolver = options.fallbackResolver ?? ((tier) => defaultFallback(tier));
-    this.#onFallback = options.onFallback;
+    this.#options = options;
+    this.#digest = options.digest ?? sha256Hex;
+    this.#fallbackResolver =
+      options.fallbackResolver ?? ((tier) => (tier === "fairy-master" ? "lightweight-hard" : null));
     this.#stopGraceMs = Math.max(0, options.stopGraceMs ?? 250);
     this.#searchTimeoutPaddingMs = Math.max(0, options.searchTimeoutPaddingMs ?? 250);
     this.#timers = options.timers ?? defaultTimers;
@@ -215,7 +188,6 @@ export class OpponentCoordinator {
   }
 
   getSnapshot(): OpponentCoordinatorSnapshot {
-    const turn = this.#activeRequest ? freezeTurn(this.#activeRequest) : null;
     return Object.freeze({
       phase: this.#phase,
       matchId: this.#match?.matchId ?? null,
@@ -223,7 +195,7 @@ export class OpponentCoordinator {
       requestedTier: this.#match?.requestedTier ?? null,
       effectiveTier: this.#match?.tier ?? null,
       visible: this.#visible,
-      turn,
+      turn: this.#activeRequest ? freezeTurn(this.#activeRequest) : null,
       failure: this.#failure ? Object.freeze({ ...this.#failure }) : null,
     });
   }
@@ -244,8 +216,6 @@ export class OpponentCoordinator {
       this.#phase !== "failed";
     this.#pendingStop = null;
     const oldProvider = this.#provider;
-    // This activation owns cleanup until it restores the provider. A newer
-    // activation must not stop or dispose the same instance a second time.
     this.#provider = null;
     const oldIdentity = this.#activeRequest;
     this.invalidateSynchronously();
@@ -266,8 +236,9 @@ export class OpponentCoordinator {
       }
       oldProvider.dispose();
     }
-    if (!this.isCurrent(generation, activation.matchId)) return;
-    await this.bootProvider(generation, activation.tier);
+    if (this.isCurrent(generation, activation.matchId)) {
+      await this.bootProvider(generation, activation.tier);
+    }
   }
 
   async requestTurn(input: OpponentTurnRequest): Promise<boolean> {
@@ -280,8 +251,9 @@ export class OpponentCoordinator {
       !this.#provider ||
       !this.#match ||
       input.matchId !== this.#match.matchId
-    )
+    ) {
       return false;
+    }
 
     const generation = this.#generation;
     const match = this.#match;
@@ -306,8 +278,9 @@ export class OpponentCoordinator {
       !this.isCurrent(generation, match.matchId) ||
       this.#provider !== provider ||
       this.#phase !== "searching"
-    )
+    ) {
       return false;
+    }
 
     const request: OpponentRequestV1 = Object.freeze({
       protocolVersion: 1,
@@ -372,66 +345,37 @@ export class OpponentCoordinator {
       return "rejected";
     }
     if (!this.isPending(generation, pending)) return "superseded";
-    if (!samePositionIdentity(receipt, request)) {
-      this.clearTurn("ready");
-      return "superseded";
-    }
     this.clearTurn("ready");
-    return receipt.status;
+    return samePositionIdentity(receipt, request) ? receipt.status : "superseded";
   }
 
   setVisible(visible: boolean): void {
     if (this.#disposed || visible === this.#visible) return;
     this.#visible = visible;
-    if (visible) {
-      this.#generation += 1;
-      this.#failure = null;
-      if (this.#terminal) this.#phase = "terminal";
-      else if (this.#pendingStop) this.#phase = "stopping";
-      else if (this.#provider) this.#phase = "ready";
-      else if (this.#match) {
-        this.#phase = "booting";
-        void this.bootProvider(this.#generation, this.#match.tier);
-      }
-      this.emit();
+    if (!visible) {
+      this.stopActiveOrRest();
       return;
     }
-    const identity = this.#activeRequest;
-    const provider = this.#provider;
-    this.invalidateSynchronously();
-    if (identity && provider) {
-      void this.stopAndRest(provider, identity);
-    } else {
-      this.#phase = this.restingPhase();
-      this.emit();
+    this.#generation += 1;
+    this.#failure = null;
+    if (this.#terminal) this.#phase = "terminal";
+    else if (this.#pendingStop) this.#phase = "stopping";
+    else if (this.#provider) this.#phase = "ready";
+    else if (this.#match) {
+      this.#phase = "booting";
+      void this.bootProvider(this.#generation, this.#match.tier);
     }
+    this.emit();
   }
 
   setTerminal(): void {
     if (this.#disposed || this.#terminal) return;
     this.#terminal = true;
-    const identity = this.#activeRequest;
-    const provider = this.#provider;
-    this.invalidateSynchronously();
-    if (identity && provider) {
-      void this.stopAndRest(provider, identity);
-    } else {
-      this.#phase = this.restingPhase();
-      this.emit();
-    }
+    this.stopActiveOrRest();
   }
 
   invalidate(): void {
-    if (this.#disposed) return;
-    const identity = this.#activeRequest;
-    const provider = this.#provider;
-    this.invalidateSynchronously();
-    if (identity && provider) {
-      void this.stopAndRest(provider, identity);
-    } else {
-      this.#phase = this.restingPhase();
-      this.emit();
-    }
+    if (!this.#disposed) this.stopActiveOrRest();
   }
 
   deactivate(): void {
@@ -460,11 +404,20 @@ export class OpponentCoordinator {
     this.emit();
     this.#listeners.clear();
     if (!provider) return;
-    if (!identity) {
-      provider.dispose();
-      return;
+    if (!identity) provider.dispose();
+    else void this.stopWithinGrace(provider, identity).finally(() => provider.dispose());
+  }
+
+  private stopActiveOrRest(): void {
+    const identity = this.#activeRequest;
+    const provider = this.#provider;
+    this.invalidateSynchronously();
+    if (identity && provider) {
+      void this.stopAndRest(provider, identity);
+    } else {
+      this.#phase = this.restingPhase();
+      this.emit();
     }
-    void this.stopWithinGrace(provider, identity).finally(() => provider.dispose());
   }
 
   private async bootProvider(generation: number, tier: OpponentTier): Promise<void> {
@@ -473,7 +426,7 @@ export class OpponentCoordinator {
     this.#phase = "booting";
     this.emit();
     try {
-      const provider = await this.#providerFactory(tier);
+      const provider = await this.#options.providerFactory(tier);
       if (!this.isCurrent(generation, matchId)) {
         provider.dispose();
         return;
@@ -503,9 +456,9 @@ export class OpponentCoordinator {
       if (outcome.failure.code === "cancelled") {
         this.#phase = this.restingPhase();
         this.emit();
-        return;
+      } else {
+        void this.fallbackOrFail(request.tier, outcome.failure, request.generation);
       }
-      void this.fallbackOrFail(request.tier, outcome.failure, request.generation);
       return;
     }
     const result = decodeOpponentResultV1(outcome.result);
@@ -537,8 +490,6 @@ export class OpponentCoordinator {
     this.#phase = "stopping";
     this.emit();
     const cooperative = await this.stopWithinGrace(provider, identity);
-    // Visibility may change repeatedly while stopping. Only replacement/disposal
-    // supersedes this stop; a returning page must wait for this provider to settle.
     if (this.#pendingStop !== stop || this.#provider !== provider) return;
     this.#pendingStop = null;
     if (!cooperative) {
@@ -575,12 +526,7 @@ export class OpponentCoordinator {
     this.#failure = failure;
     this.emit();
     try {
-      await this.#onFallback?.({
-        matchId: match.matchId,
-        fromTier,
-        toTier,
-        failure,
-      });
+      await this.#options.onFallback?.({ matchId: match.matchId, fromTier, toTier, failure });
     } catch {
       oldProvider?.dispose();
       if (this.isCurrent(generation, match.matchId)) {
@@ -589,21 +535,22 @@ export class OpponentCoordinator {
       return;
     }
     oldProvider?.dispose();
-    if (!this.isCurrent(generation, match.matchId)) return;
-    await this.bootProvider(generation, toTier);
+    if (this.isCurrent(generation, match.matchId)) await this.bootProvider(generation, toTier);
+  }
+
+  private clearActiveTurn(): void {
+    this.clearSearchTimeout();
+    this.#activeRequest = null;
+    this.#pending = null;
   }
 
   private invalidateSynchronously(): void {
     this.#generation += 1;
-    this.clearSearchTimeout();
-    this.#activeRequest = null;
-    this.#pending = null;
+    this.clearActiveTurn();
   }
 
   private clearTurn(phase: OpponentCoordinatorPhase): void {
-    this.clearSearchTimeout();
-    this.#activeRequest = null;
-    this.#pending = null;
+    this.clearActiveTurn();
     this.#phase = this.#visible && !this.#terminal ? phase : this.restingPhase();
     this.emit();
   }
@@ -652,9 +599,7 @@ export class OpponentCoordinator {
   }
 
   private fail(failure: OpponentProviderFailure): void {
-    this.clearSearchTimeout();
-    this.#activeRequest = null;
-    this.#pending = null;
+    this.clearActiveTurn();
     this.#failure = failure;
     this.#phase = "failed";
     this.emit();
