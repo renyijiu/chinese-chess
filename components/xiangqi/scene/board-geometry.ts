@@ -6,7 +6,6 @@ import {
 
 export type BoardPoint = readonly [x: number, z: number];
 export type BoardSegment = readonly [start: BoardPoint, end: BoardPoint];
-
 export type BoardOrnamentKind = "brick-impression" | "gate-cue" | "tile-medallion" | "water-swirl";
 
 export type BoardOrnamentPlacement = Readonly<{
@@ -17,12 +16,7 @@ export type BoardOrnamentPlacement = Readonly<{
   rotation: number;
   scale: readonly [x: number, z: number];
 }>;
-
-export type ClayTilePlacement = Readonly<{
-  position: BoardPoint;
-  rotation: number;
-}>;
-
+export type ClayTilePlacement = Readonly<{ position: BoardPoint; rotation: number }>;
 export type EnclosureWallPlacement = Readonly<{
   position: BoardPoint;
   scale: readonly [x: number, y: number, z: number];
@@ -42,52 +36,45 @@ const NORTH_RIVER_BANK = ASCENDING_RANKS[5] ?? BOARD_SPACING / 2;
 const SOUTH_PALACE_RANK = ASCENDING_RANKS[2] ?? RANK_MIN + 2 * BOARD_SPACING;
 const NORTH_PALACE_RANK = ASCENDING_RANKS[7] ?? RANK_MAX - 2 * BOARD_SPACING;
 
-function addCornerMark(
-  segments: BoardSegment[],
-  x: number,
-  z: number,
-  xDirection: -1 | 1,
-  zDirection: -1 | 1,
-) {
-  const offset = 0.17;
-  const length = 0.12;
-  const cornerX = x + xDirection * offset;
-  const cornerZ = z + zDirection * offset;
-  segments.push([
-    [cornerX, cornerZ],
-    [cornerX - xDirection * length, cornerZ],
-  ]);
-  segments.push([
-    [cornerX, cornerZ],
-    [cornerX, cornerZ - zDirection * length],
-  ]);
+function addCornerMark(segments: BoardSegment[], x: number, z: number, xd: -1 | 1, zd: -1 | 1) {
+  const cx = x + xd * 0.17;
+  const cz = z + zd * 0.17;
+  segments.push(
+    [
+      [cx, cz],
+      [cx - xd * 0.12, cz],
+    ],
+    [
+      [cx, cz],
+      [cx, cz - zd * 0.12],
+    ],
+  );
 }
 
 /** Pure, rule-correct Xiangqi line topology in scene-space X/Z coordinates. */
 export function makeBoardSegments(): BoardSegment[] {
-  const segments: BoardSegment[] = [];
-  ASCENDING_RANKS.forEach((z) =>
-    segments.push([
-      [FILE_MIN, z],
-      [FILE_MAX, z],
-    ]),
-  );
+  const segments: BoardSegment[] = ASCENDING_RANKS.map((z) => [
+    [FILE_MIN, z],
+    [FILE_MAX, z],
+  ]);
   BOARD_FILE_POSITIONS.forEach((x, index) => {
     if (index === 0 || index === BOARD_FILE_POSITIONS.length - 1) {
       segments.push([
         [x, RANK_MIN],
         [x, RANK_MAX],
       ]);
-      return;
+    } else {
+      segments.push(
+        [
+          [x, RANK_MIN],
+          [x, SOUTH_RIVER_BANK],
+        ],
+        [
+          [x, NORTH_RIVER_BANK],
+          [x, RANK_MAX],
+        ],
+      );
     }
-    segments.push([
-      [x, RANK_MIN],
-      [x, SOUTH_RIVER_BANK],
-    ]);
-    segments.push([
-      [x, NORTH_RIVER_BANK],
-      [x, RANK_MAX],
-    ]);
   });
   segments.push(
     [
@@ -108,22 +95,19 @@ export function makeBoardSegments(): BoardSegment[] {
     ],
   );
 
-  const markedIntersections = [
-    ...[-3, 3].flatMap((file) =>
-      [-2.5, 2.5].map((rank) => [file * BOARD_SPACING, rank * BOARD_SPACING]),
-    ),
-    ...[-4, -2, 0, 2, 4].flatMap((file) =>
-      [-1.5, 1.5].map((rank) => [file * BOARD_SPACING, rank * BOARD_SPACING]),
+  const marked = [
+    ...[-3, 3].flatMap((f) => [-2.5, 2.5].map((r) => [f * BOARD_SPACING, r * BOARD_SPACING])),
+    ...[-4, -2, 0, 2, 4].flatMap((f) =>
+      [-1.5, 1.5].map((r) => [f * BOARD_SPACING, r * BOARD_SPACING]),
     ),
   ] as Array<[number, number]>;
-
-  markedIntersections.forEach(([x, z]) => {
-    const xDirections: Array<-1 | 1> = x === FILE_MIN ? [1] : x === FILE_MAX ? [-1] : [-1, 1];
-    xDirections.forEach((xDirection) => {
-      addCornerMark(segments, x, z, xDirection, -1);
-      addCornerMark(segments, x, z, xDirection, 1);
-    });
-  });
+  for (const [x, z] of marked) {
+    const xDirs: Array<-1 | 1> = x === FILE_MIN ? [1] : x === FILE_MAX ? [-1] : [-1, 1];
+    for (const xd of xDirs) {
+      addCornerMark(segments, x, z, xd, -1);
+      addCornerMark(segments, x, z, xd, 1);
+    }
+  }
   return segments;
 }
 
@@ -139,13 +123,11 @@ function randomSequence(seed: number) {
 export function makeClayTilePlacements(): ClayTilePlacement[] {
   const random = randomSequence(41);
   const placements: ClayTilePlacement[] = [];
-
   for (let file = 0; file < 8; file += 1) {
     for (const rankInterval of [-4, -3, -2, -1, 1, 2, 3, 4]) {
-      const variation = random();
       placements.push({
         position: [(file - 3.5) * BOARD_SPACING, rankInterval * BOARD_SPACING],
-        rotation: (variation - 0.5) * 0.018,
+        rotation: (random() - 0.5) * 0.018,
       });
     }
   }
@@ -155,46 +137,40 @@ export function makeClayTilePlacements(): ClayTilePlacement[] {
 /** Rounded wall runs for the Qin mausoleum's rectangular double enclosure and four axial gates. */
 export function makeEnclosureWallPlacements(): EnclosureWallPlacement[] {
   const placements: EnclosureWallPlacement[] = [];
-  const enclosures = [
-    { gateHalfWidth: 0.72, halfDepth: 6.82, halfWidth: 6.08, height: 0.34, thickness: 0.28 },
-    { gateHalfWidth: 0.62, halfDepth: 6.28, halfWidth: 5.54, height: 0.25, thickness: 0.2 },
-  ] as const;
-
-  for (const enclosure of enclosures) {
-    const horizontalLength = enclosure.halfWidth - enclosure.gateHalfWidth;
-    const horizontalCenter = (enclosure.halfWidth + enclosure.gateHalfWidth) / 2;
-    const verticalLength = enclosure.halfDepth - enclosure.gateHalfWidth;
-    const verticalCenter = (enclosure.halfDepth + enclosure.gateHalfWidth) / 2;
-
-    for (const z of [-enclosure.halfDepth, enclosure.halfDepth]) {
-      for (const x of [-horizontalCenter, horizontalCenter]) {
-        placements.push({
-          position: [x, z],
-          scale: [horizontalLength, enclosure.height, enclosure.thickness],
-        });
-      }
+  for (const e of [
+    { gate: 0.72, hd: 6.82, hw: 6.08, h: 0.34, t: 0.28 },
+    { gate: 0.62, hd: 6.28, hw: 5.54, h: 0.25, t: 0.2 },
+  ]) {
+    const hLen = e.hw - e.gate;
+    const hCenter = (e.hw + e.gate) / 2;
+    const vLen = e.hd - e.gate;
+    const vCenter = (e.hd + e.gate) / 2;
+    for (const z of [-e.hd, e.hd]) {
+      for (const x of [-hCenter, hCenter])
+        placements.push({ position: [x, z], scale: [hLen, e.h, e.t] });
     }
-    for (const x of [-enclosure.halfWidth, enclosure.halfWidth]) {
-      for (const z of [-verticalCenter, verticalCenter]) {
-        placements.push({
-          position: [x, z],
-          scale: [enclosure.thickness, enclosure.height, verticalLength],
-        });
-      }
+    for (const x of [-e.hw, e.hw]) {
+      for (const z of [-vCenter, vCenter])
+        placements.push({ position: [x, z], scale: [e.t, e.h, vLen] });
     }
   }
   return placements;
 }
 
-function ornament(
+const ornament = (
   kind: BoardOrnamentKind,
   position: BoardPoint,
   footprintRadius: number,
   scale: readonly [number, number],
   rotation = 0,
-): BoardOrnamentPlacement {
-  return { footprintRadius, interactive: false, kind, position, rotation, scale };
-}
+): BoardOrnamentPlacement => ({
+  footprintRadius,
+  interactive: false,
+  kind,
+  position,
+  rotation,
+  scale,
+});
 
 /** Sparse impressions remain in the enclosure apron, beyond every piece and pointer footprint. */
 export function makeBoardOrnamentPlacements(): BoardOrnamentPlacement[] {
@@ -213,19 +189,19 @@ export function makeBoardOrnamentPlacements(): BoardOrnamentPlacement[] {
   ];
 
   for (const x of [-4.2, -2.8, -1.4, 1.4, 2.8, 4.2]) {
-    const jitter = (random() - 0.5) * 0.08;
-    const rotation = (random() - 0.5) * 0.16;
+    const j = (random() - 0.5) * 0.08;
+    const r = (random() - 0.5) * 0.16;
     placements.push(
-      ornament("brick-impression", [x + jitter, -5.9], 0.09, [0.23, 0.08], rotation),
-      ornament("brick-impression", [-x + jitter, 5.9], 0.09, [0.23, 0.08], -rotation),
+      ornament("brick-impression", [x + j, -5.9], 0.09, [0.23, 0.08], r),
+      ornament("brick-impression", [-x + j, 5.9], 0.09, [0.23, 0.08], -r),
     );
   }
   for (const z of [-4, -2.6, 2.6, 4]) {
-    const jitter = (random() - 0.5) * 0.08;
-    const rotation = (random() - 0.5) * 0.16;
+    const j = (random() - 0.5) * 0.08;
+    const r = (random() - 0.5) * 0.16;
     placements.push(
-      ornament("brick-impression", [-5.32, z + jitter], 0.09, [0.08, 0.23], rotation),
-      ornament("brick-impression", [5.32, -z + jitter], 0.09, [0.08, 0.23], -rotation),
+      ornament("brick-impression", [-5.32, z + j], 0.09, [0.08, 0.23], r),
+      ornament("brick-impression", [5.32, -z + j], 0.09, [0.08, 0.23], -r),
     );
   }
   return placements;

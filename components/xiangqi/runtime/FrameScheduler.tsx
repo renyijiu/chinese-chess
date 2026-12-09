@@ -74,6 +74,12 @@ export function FrameScheduler({
   const contextLost = useRef(false);
   const requestNextFrame = useRef<() => void>(() => undefined);
 
+  const cancelFrame = useCallback(() => {
+    if (frameRequest.current === null) return;
+    window.cancelAnimationFrame(frameRequest.current);
+    frameRequest.current = null;
+  }, []);
+
   const register = useCallback<RegisterFrame>(
     (task, onError) => {
       const registration: ScheduledFrameRegistration = onError ? { onError, task } : { task };
@@ -82,13 +88,10 @@ export function FrameScheduler({
       requestNextFrame.current();
       return () => {
         tasks.current.delete(registration);
-        if (tasks.current.size === 0 && frameRequest.current !== null) {
-          window.cancelAnimationFrame(frameRequest.current);
-          frameRequest.current = null;
-        }
+        if (tasks.current.size === 0) cancelFrame();
       };
     },
-    [invalidate],
+    [cancelFrame, invalidate],
   );
 
   useEffect(() => {
@@ -117,42 +120,41 @@ export function FrameScheduler({
             ? timestamp
             : advanceScheduledFrameTime(scheduledAt.current, timestamp, ambientFps);
         lastFrame.current = timestamp;
-        const elapsedSeconds = timestamp / 1000;
-        const deltaSeconds = Math.min((timestamp - previous) / 1000, 0.1);
-        runScheduledFrameTasks(tasks.current, elapsedSeconds, deltaSeconds);
+        runScheduledFrameTasks(
+          tasks.current,
+          timestamp / 1000,
+          Math.min((timestamp - previous) / 1000, 0.1),
+        );
         invalidate();
       }
       schedule();
     };
 
-    const restartAfterVisibilityChange = () => {
+    const resetClockAndResume = () => {
       lastFrame.current = 0;
       scheduledAt.current = 0;
-      if (document.hidden && frameRequest.current !== null) {
-        window.cancelAnimationFrame(frameRequest.current);
-        frameRequest.current = null;
-        return;
-      }
-      if (!document.hidden) {
-        invalidate();
-        schedule();
+      invalidate();
+      schedule();
+    };
+
+    const restartAfterVisibilityChange = () => {
+      if (document.hidden) {
+        lastFrame.current = 0;
+        scheduledAt.current = 0;
+        cancelFrame();
+      } else {
+        resetClockAndResume();
       }
     };
 
     const handleContextLost = () => {
       contextLost.current = true;
-      if (frameRequest.current !== null) {
-        window.cancelAnimationFrame(frameRequest.current);
-        frameRequest.current = null;
-      }
+      cancelFrame();
     };
 
     const handleContextRestored = () => {
       contextLost.current = false;
-      lastFrame.current = 0;
-      scheduledAt.current = 0;
-      invalidate();
-      schedule();
+      resetClockAndResume();
     };
 
     document.addEventListener("visibilitychange", restartAfterVisibilityChange);
@@ -167,10 +169,9 @@ export function FrameScheduler({
       document.removeEventListener("visibilitychange", restartAfterVisibilityChange);
       gl.domElement.removeEventListener("webglcontextlost", handleContextLost);
       gl.domElement.removeEventListener("webglcontextrestored", handleContextRestored);
-      if (frameRequest.current !== null) window.cancelAnimationFrame(frameRequest.current);
-      frameRequest.current = null;
+      cancelFrame();
     };
-  }, [ambientFps, gl, invalidate]);
+  }, [ambientFps, cancelFrame, gl, invalidate]);
 
   const value = useMemo(() => ({ register, hasTasks: () => tasks.current.size > 0 }), [register]);
   return <FrameSchedulerContext.Provider value={value}>{children}</FrameSchedulerContext.Provider>;

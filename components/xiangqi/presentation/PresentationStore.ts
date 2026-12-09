@@ -21,10 +21,7 @@ export type ActivePresentation = Readonly<{
   transition: GameActionTransition;
 }>;
 
-export type PresentationSnapshot = Readonly<{
-  active: ActivePresentation | null;
-}>;
-
+export type PresentationSnapshot = Readonly<{ active: ActivePresentation | null }>;
 export type PresentationCue = Readonly<{
   actionId: string;
   marker: PresentationMarker;
@@ -47,17 +44,12 @@ const CAPTURE_MARKERS: readonly TimelineMarker[] = [
   { at: 1, id: "complete" },
 ];
 
-function isCapture(transition: GameActionTransition) {
-  return transition.events.some((event) => event.type === "PieceCaptured");
-}
-
-function isMove(transition: GameActionTransition) {
-  return transition.events.some((event) => event.type === "MoveCommitted");
-}
-
-function isTerminalDefeat(transition: GameActionTransition) {
-  return transition.events.some((event) => event.type === "Resigned" || event.type === "GameEnded");
-}
+const subscribeSet = <T>(set: Set<T>, listener: T) => {
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+  };
+};
 
 export class PresentationStore {
   private activePromise: Promise<TimelineResult> | null = null;
@@ -74,28 +66,10 @@ export class PresentationStore {
 
   readonly getSnapshot = () => this.snapshot;
   readonly getProgress = () => this.progress;
-
-  /** Called by the existing scene director; never publishes React state. */
-  readonly subscribeFrame = (listener: () => void) => {
-    this.frameListeners.add(listener);
-    return () => {
-      this.frameListeners.delete(listener);
-    };
-  };
-
-  readonly subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  readonly subscribeCue = (listener: (cue: PresentationCue) => void) => {
-    this.cueListeners.add(listener);
-    return () => {
-      this.cueListeners.delete(listener);
-    };
-  };
+  readonly subscribeFrame = (listener: () => void) => subscribeSet(this.frameListeners, listener);
+  readonly subscribe = (listener: () => void) => subscribeSet(this.listeners, listener);
+  readonly subscribeCue = (listener: (cue: PresentationCue) => void) =>
+    subscribeSet(this.cueListeners, listener);
 
   get active() {
     return this.timeline.activeCount > 0;
@@ -131,9 +105,11 @@ export class PresentationStore {
 
     this.clearFallbackTimer();
     this.timeline.skip(undefined, "game-replaced");
-    const capture = isCapture(transition);
-    const moving = isMove(transition);
-    const terminalDefeat = isTerminalDefeat(transition);
+    const capture = transition.events.some((e) => e.type === "PieceCaptured");
+    const moving = transition.events.some((e) => e.type === "MoveCommitted");
+    const terminalDefeat = transition.events.some(
+      (e) => e.type === "Resigned" || e.type === "GameEnded",
+    );
     const durationMs = transition.reducedMotion
       ? 100
       : capture
@@ -143,12 +119,9 @@ export class PresentationStore {
           : moving
             ? 700
             : 550;
-    const markers = capture || terminalDefeat ? CAPTURE_MARKERS : MOVE_MARKERS;
     const firedMarkers = new Set<PresentationMarker>();
     this.progress = 0;
-    this.snapshot = {
-      active: { firedMarkers: new Set(), progress: 0, transition },
-    };
+    this.snapshot = { active: { firedMarkers: new Set(), progress: 0, transition } };
     this.emit();
 
     const timeoutMs = durationMs + 750;
@@ -156,22 +129,23 @@ export class PresentationStore {
       .play({
         durationMs,
         id: transition.actionId,
-        markers,
+        markers: capture || terminalDefeat ? CAPTURE_MARKERS : MOVE_MARKERS,
         onMarker: (marker) => {
           const presentationMarker = marker.id as PresentationMarker;
           firedMarkers.add(presentationMarker);
           this.cueListeners.forEach((listener) => {
             try {
-              listener({
-                actionId: transition.actionId,
-                marker: presentationMarker,
-                transition,
-              });
+              listener({ actionId: transition.actionId, marker: presentationMarker, transition });
             } catch {
-              // A future audio/VFX cue consumer cannot stop the authoritative timeline.
+              // Cue consumer failures cannot stop the authoritative timeline.
             }
           });
-          this.publishActive(transition, firedMarkers, this.progress);
+          if (this.snapshot.active?.transition.actionId === transition.actionId) {
+            this.snapshot = {
+              active: { firedMarkers: new Set(firedMarkers), progress: this.progress, transition },
+            };
+            this.emit();
+          }
         },
         onProgress: (progress) => {
           if (this.snapshot.active?.transition.actionId !== transition.actionId) return;
@@ -227,27 +201,15 @@ export class PresentationStore {
   }
 
   private clearFallbackTimer(expectedActionId?: string) {
-    if (expectedActionId && this.fallbackActionId !== expectedActionId) return;
-    if (this.fallbackTimer === null) return;
+    if (
+      (expectedActionId && this.fallbackActionId !== expectedActionId) ||
+      this.fallbackTimer === null
+    ) {
+      return;
+    }
     clearTimeout(this.fallbackTimer);
     this.fallbackTimer = null;
     this.fallbackActionId = null;
-  }
-
-  private publishActive(
-    transition: GameActionTransition,
-    markers: ReadonlySet<PresentationMarker>,
-    progress: number,
-  ) {
-    if (this.snapshot.active?.transition.actionId !== transition.actionId) return;
-    this.snapshot = {
-      active: {
-        firedMarkers: new Set(markers),
-        progress,
-        transition,
-      },
-    };
-    this.emit();
   }
 
   private emit() {

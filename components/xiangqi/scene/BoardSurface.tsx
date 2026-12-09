@@ -2,7 +2,6 @@
 
 /* oxlint-disable react/no-unknown-property -- R3F scene graph props are valid custom JSX properties. */
 
-import { RoundedBox } from "@react-three/drei";
 import {
   Component,
   memo,
@@ -29,10 +28,26 @@ import {
 import { cssHex, QIN_DIORAMA_THEME } from "./scene-theme";
 import type { EnvironmentLayerStatus } from "./diorama-environment";
 
-const FILE_MIN = Math.min(...BOARD_FILE_POSITIONS);
-const FILE_MAX = Math.max(...BOARD_FILE_POSITIONS);
+const FILE_SPAN = Math.max(...BOARD_FILE_POSITIONS) - Math.min(...BOARD_FILE_POSITIONS);
 const TILE_HEIGHT = 0.24;
 const TILE_TOP_Y = BOARD_SURFACE_Y - 0.035;
+const NO_RAYCAST = () => null;
+const FLAT_ROTATION: readonly [number, number, number] = [-Math.PI / 2, 0, 0];
+
+function writeInstances<T>(
+  mesh: THREE.InstancedMesh | null,
+  items: readonly T[],
+  apply: (t: THREE.Object3D, item: T, index: number) => void,
+) {
+  if (!mesh) return;
+  const transform = new THREE.Object3D();
+  items.forEach((item, index) => {
+    apply(transform, item, index);
+    transform.updateMatrix();
+    mesh.setMatrixAt(index, transform.matrix);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+}
 
 function QinClayTiles({ castShadow = true }: { castShadow?: boolean }) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
@@ -44,19 +59,11 @@ function QinClayTiles({ castShadow = true }: { castShadow?: boolean }) {
   const tiles = useMemo(() => makeClayTilePlacements(), []);
 
   useLayoutEffect(() => {
-    const mesh = meshRef.current;
-    if (!mesh) return;
-    const transform = new THREE.Object3D();
-
-    tiles.forEach((tile, index) => {
-      transform.position.set(tile.position[0], TILE_TOP_Y - TILE_HEIGHT / 2, tile.position[1]);
-      transform.rotation.set(0, tile.rotation, 0);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
+    writeInstances(meshRef.current, tiles, (t, tile) => {
+      t.position.set(tile.position[0], TILE_TOP_Y - TILE_HEIGHT / 2, tile.position[1]);
+      t.rotation.set(0, tile.rotation, 0);
     });
-    mesh.instanceMatrix.needsUpdate = true;
   }, [tiles]);
-
   useEffect(() => () => geometry.dispose(), [geometry]);
 
   return (
@@ -65,7 +72,7 @@ function QinClayTiles({ castShadow = true }: { castShadow?: boolean }) {
       args={[geometry, undefined, tiles.length]}
       castShadow={castShadow}
       name="qin-clay-tiles"
-      raycast={() => null}
+      raycast={NO_RAYCAST}
       receiveShadow
     >
       <meshStandardMaterial color={QIN_DIORAMA_THEME.materials.firedClay} roughness={0.92} />
@@ -78,25 +85,18 @@ export function BoardLines({ castShadow = true }: { castShadow?: boolean }) {
   const segments = useMemo(() => makeBoardSegments(), []);
 
   useLayoutEffect(() => {
-    const mesh = meshRef.current;
-    if (!mesh) return;
-    const transform = new THREE.Object3D();
     const up = new THREE.Vector3(0, 1, 0);
     const start = new THREE.Vector3();
     const end = new THREE.Vector3();
     const direction = new THREE.Vector3();
-    segments.forEach(([[x1, z1], [x2, z2]], index) => {
+    writeInstances(meshRef.current, segments, (t, [[x1, z1], [x2, z2]]) => {
       start.set(x1, BOARD_SURFACE_Y - 0.021, z1);
       end.set(x2, BOARD_SURFACE_Y - 0.021, z2);
       direction.subVectors(end, start);
-      const length = direction.length();
-      transform.position.copy(start).add(end).multiplyScalar(0.5);
-      transform.quaternion.setFromUnitVectors(up, direction.normalize());
-      transform.scale.set(1, length, 1);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
+      t.position.copy(start).add(end).multiplyScalar(0.5);
+      t.quaternion.setFromUnitVectors(up, direction.normalize());
+      t.scale.set(1, start.distanceTo(end), 1);
     });
-    mesh.instanceMatrix.needsUpdate = true;
   }, [segments]);
 
   return (
@@ -105,7 +105,7 @@ export function BoardLines({ castShadow = true }: { castShadow?: boolean }) {
       args={[undefined, undefined, segments.length]}
       castShadow={castShadow}
       name="black-lacquer-grid"
-      raycast={() => null}
+      raycast={NO_RAYCAST}
     >
       <cylinderGeometry args={[0.024, 0.024, 1, 8]} />
       <meshStandardMaterial
@@ -117,77 +117,47 @@ export function BoardLines({ castShadow = true }: { castShadow?: boolean }) {
   );
 }
 
-const glazeVertexShader = `
-  uniform float uTime;
-  varying vec2 vUv;
-  varying float vWave;
-
-  void main() {
-    vUv = uv;
-    vec3 displaced = position;
-    float wave = sin(position.x * 1.7 + uTime * 0.42) * 0.012;
-    wave += sin(position.x * 3.9 - uTime * 0.58 + position.y * 3.0) * 0.006;
-    displaced.z += wave;
-    vWave = wave;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
-  }
-`;
-
-const glazeFragmentShader = `
-  uniform float uTime;
-  uniform vec3 uDeepColor;
-  uniform vec3 uShallowColor;
-  uniform vec3 uGlintColor;
-  varying vec2 vUv;
-  varying float vWave;
-
-  void main() {
-    float current = sin(vUv.x * 24.0 - uTime * 0.48 + sin(vUv.y * 9.0)) * 0.5 + 0.5;
-    float swirl = sin(length(vUv - vec2(0.5)) * 42.0 - uTime * 0.34) * 0.5 + 0.5;
-    float glint = smoothstep(0.91, 1.0, current * 0.7 + swirl * 0.3) * 0.18;
-    float blend = clamp(vUv.y * 0.42 + 0.24 + vWave * 2.5, 0.0, 1.0);
-    vec3 color = mix(uDeepColor, uShallowColor, blend);
-    color += uGlintColor * glint;
-    gl_FragColor = vec4(color, 0.94);
-  }
-`;
+const GLAZE_VERTEX_SHADER = `uniform float uTime;varying vec2 vUv;varying float vWave;
+void main(){vUv=uv;vec3 d=position;float w=sin(position.x*1.7+uTime*0.42)*0.012+sin(position.x*3.9-uTime*0.58+position.y*3.0)*0.006;d.z+=w;vWave=w;gl_Position=projectionMatrix*modelViewMatrix*vec4(d,1.0);}`;
+const GLAZE_FRAGMENT_SHADER = `uniform float uTime;uniform vec3 uDeepColor;uniform vec3 uShallowColor;uniform vec3 uGlintColor;varying vec2 vUv;varying float vWave;
+void main(){float cur=sin(vUv.x*24.0-uTime*0.48+sin(vUv.y*9.0))*0.5+0.5;float sw=sin(length(vUv-vec2(0.5))*42.0-uTime*0.34)*0.5+0.5;float gl=smoothstep(0.91,1.0,cur*0.7+sw*0.3)*0.18;vec3 c=mix(uDeepColor,uShallowColor,clamp(vUv.y*0.42+0.24+vWave*2.5,0.0,1.0))+uGlintColor*gl;gl_FragColor=vec4(c,0.94);}`;
 
 class OptionalRiverBoundary extends Component<
-  {
-    children: ReactNode;
-    onStatus: (status: EnvironmentLayerStatus) => void;
-  },
+  { children: ReactNode; onStatus: (status: EnvironmentLayerStatus) => void },
   { failed: boolean }
 > {
   state = { failed: false };
-
   static getDerivedStateFromError() {
     return { failed: true };
   }
-
   componentDidCatch(error: Error) {
     console.warn("Animated Qin glaze degraded to its static river surface", error);
     this.props.onStatus("degraded");
   }
-
   render() {
     return this.state.failed ? <StaticGlazedRiver /> : this.props.children;
   }
 }
 
+function RiverBed({ metalness, roughness }: { metalness: number; roughness: number }) {
+  return (
+    <mesh raycast={NO_RAYCAST} receiveShadow position={[0, 0.31, 0]}>
+      <boxGeometry args={[FILE_SPAN + 0.14, 0.16, BOARD_SPACING - 0.06]} />
+      <meshStandardMaterial
+        color={QIN_DIORAMA_THEME.materials.blackLacquer}
+        metalness={metalness}
+        roughness={roughness}
+      />
+    </mesh>
+  );
+}
+
 function StaticGlazedRiver() {
   return (
     <group name="qin-glazed-river-fallback">
-      <mesh raycast={() => null} receiveShadow position={[0, 0.31, 0]}>
-        <boxGeometry args={[FILE_MAX - FILE_MIN + 0.14, 0.16, BOARD_SPACING - 0.06]} />
-        <meshStandardMaterial
-          color={QIN_DIORAMA_THEME.materials.blackLacquer}
-          metalness={0.04}
-          roughness={0.72}
-        />
-      </mesh>
-      <mesh raycast={() => null} position={[0, 0.455, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[FILE_MAX - FILE_MIN, BOARD_SPACING - 0.14]} />
+      <RiverBed metalness={0.04} roughness={0.72} />
+      <mesh raycast={NO_RAYCAST} position={[0, 0.455, 0]} rotation={FLAT_ROTATION}>
+        <planeGeometry args={[FILE_SPAN, BOARD_SPACING - 0.14]} />
         <meshStandardMaterial
           color={QIN_DIORAMA_THEME.accents.mineralBlue}
           metalness={0.05}
@@ -236,27 +206,20 @@ function GlazedRiver({
 
   return (
     <group name={animate ? "qin-glazed-river-animated" : "qin-glazed-river-static"}>
-      <mesh raycast={() => null} receiveShadow position={[0, 0.31, 0]}>
-        <boxGeometry args={[FILE_MAX - FILE_MIN + 0.14, 0.16, BOARD_SPACING - 0.06]} />
-        <meshStandardMaterial
-          color={QIN_DIORAMA_THEME.materials.blackLacquer}
-          metalness={0.08}
-          roughness={0.64}
-        />
-      </mesh>
-      <mesh raycast={() => null} position={[0, 0.455, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[FILE_MAX - FILE_MIN, BOARD_SPACING - 0.14, 32, 4]} />
+      <RiverBed metalness={0.08} roughness={0.64} />
+      <mesh raycast={NO_RAYCAST} position={[0, 0.455, 0]} rotation={FLAT_ROTATION}>
+        <planeGeometry args={[FILE_SPAN, BOARD_SPACING - 0.14, 32, 4]} />
         <shaderMaterial
           ref={materialRef}
-          fragmentShader={glazeFragmentShader}
+          fragmentShader={GLAZE_FRAGMENT_SHADER}
           transparent
           uniforms={uniforms}
-          vertexShader={glazeVertexShader}
+          vertexShader={GLAZE_VERTEX_SHADER}
         />
       </mesh>
       {[-BOARD_SPACING / 2, BOARD_SPACING / 2].map((z) => (
-        <mesh key={z} raycast={() => null} receiveShadow position={[0, 0.525, z]}>
-          <boxGeometry args={[FILE_MAX - FILE_MIN + 0.32, 0.18, 0.15, 1, 1, 2]} />
+        <mesh key={z} raycast={NO_RAYCAST} receiveShadow position={[0, 0.525, z]}>
+          <boxGeometry args={[FILE_SPAN + 0.32, 0.18, 0.15, 1, 1, 2]} />
           <meshStandardMaterial
             color={QIN_DIORAMA_THEME.materials.firedClayShadow}
             metalness={0.02}
@@ -303,7 +266,7 @@ function RiverInscription({
     };
   }, [text]);
   return (
-    <mesh raycast={() => null} position={position} rotation={[-Math.PI / 2, 0, 0]}>
+    <mesh raycast={NO_RAYCAST} position={position} rotation={FLAT_ROTATION}>
       <planeGeometry args={[2.5, 0.63]} />
       <meshBasicMaterial ref={materialRef} alphaTest={0.08} transparent toneMapped={false} />
     </mesh>
@@ -312,62 +275,59 @@ function RiverInscription({
 
 function QinDoubleEnclosure({ castShadow }: { castShadow: boolean }) {
   const wallRef = useRef<THREE.InstancedMesh>(null);
-  const wallGeometry = useMemo(() => new RoundedBoxGeometry(1, 1, 1, 2, 0.16), []);
+  const geometries = useMemo(
+    () =>
+      [
+        new RoundedBoxGeometry(13.3, 0.72, 14.78, 3, 0.24),
+        new RoundedBoxGeometry(12.76, 0.2, 14.22, 2, 0.12),
+        new RoundedBoxGeometry(1, 1, 1, 2, 0.16),
+      ] as const,
+    [],
+  );
   const walls = useMemo(() => makeEnclosureWallPlacements(), []);
 
   useLayoutEffect(() => {
-    const mesh = wallRef.current;
-    if (!mesh) return;
-    const transform = new THREE.Object3D();
-    walls.forEach((wall, index) => {
-      transform.position.set(wall.position[0], BOARD_SURFACE_Y - 0.2, wall.position[1]);
-      transform.scale.set(...wall.scale);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
+    writeInstances(wallRef.current, walls, (t, wall) => {
+      t.position.set(wall.position[0], BOARD_SURFACE_Y - 0.2, wall.position[1]);
+      t.scale.set(...wall.scale);
     });
-    mesh.instanceMatrix.needsUpdate = true;
   }, [walls]);
-
-  useEffect(() => () => wallGeometry.dispose(), [wallGeometry]);
+  useEffect(() => () => geometries.forEach((g) => g.dispose()), [geometries]);
 
   return (
     <group name="qin-double-enclosure">
-      <RoundedBox
-        args={[13.3, 0.72, 14.78]}
+      <mesh
         castShadow={castShadow}
+        geometry={geometries[0]}
         position={[0, 0.02, 0]}
-        radius={0.24}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
         receiveShadow
-        smoothness={3}
       >
         <meshStandardMaterial
           color={QIN_DIORAMA_THEME.materials.firedClayShadow}
           metalness={0.02}
           roughness={0.97}
         />
-      </RoundedBox>
-      <RoundedBox
-        args={[12.76, 0.2, 14.22]}
+      </mesh>
+      <mesh
         castShadow={castShadow}
+        geometry={geometries[1]}
         position={[0, 0.4, 0]}
-        radius={0.12}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
         receiveShadow
-        smoothness={2}
       >
         <meshStandardMaterial
           color={QIN_DIORAMA_THEME.materials.firedClay}
           metalness={0.01}
           roughness={0.95}
         />
-      </RoundedBox>
+      </mesh>
       <instancedMesh
         ref={wallRef}
-        args={[wallGeometry, undefined, walls.length]}
+        args={[geometries[2], undefined, walls.length]}
         castShadow={castShadow}
         name="qin-mausoleum-double-wall"
-        raycast={() => null}
+        raycast={NO_RAYCAST}
         receiveShadow
       >
         <meshStandardMaterial color={QIN_DIORAMA_THEME.materials.firedClayLight} roughness={0.93} />
@@ -381,7 +341,6 @@ function QinBoardOrnaments() {
   const gateRef = useRef<THREE.InstancedMesh>(null);
   const medallionRef = useRef<THREE.InstancedMesh>(null);
   const swirlRef = useRef<THREE.InstancedMesh>(null);
-  const ornaments = useMemo(() => makeBoardOrnamentPlacements(), []);
   const byKind = useMemo(() => {
     const groups: Record<BoardOrnamentKind, ReturnType<typeof makeBoardOrnamentPlacements>> = {
       "brick-impression": [],
@@ -389,34 +348,24 @@ function QinBoardOrnaments() {
       "tile-medallion": [],
       "water-swirl": [],
     };
-    ornaments.forEach((placement) => groups[placement.kind].push(placement));
+    makeBoardOrnamentPlacements().forEach((p) => groups[p.kind].push(p));
     return groups;
-  }, [ornaments]);
+  }, []);
 
   useLayoutEffect(() => {
-    const transform = new THREE.Object3D();
-    const write = (
-      ref: typeof brickRef,
-      kind: BoardOrnamentKind,
-      y: number,
-      flatRotation = false,
-    ) => {
-      const mesh = ref.current;
-      if (!mesh) return;
-      byKind[kind].forEach((placement, index) => {
-        transform.position.set(placement.position[0], y, placement.position[1]);
-        transform.rotation.set(flatRotation ? Math.PI / 2 : 0, placement.rotation, 0);
-        transform.scale.set(placement.scale[0], 1, placement.scale[1]);
-        transform.updateMatrix();
-        mesh.setMatrixAt(index, transform.matrix);
+    const entries = [
+      [brickRef, "brick-impression", 0.515, false],
+      [gateRef, "gate-cue", 0.57, false],
+      [medallionRef, "tile-medallion", 0.535, false],
+      [swirlRef, "water-swirl", 0.55, true],
+    ] as const;
+    for (const [ref, kind, y, flat] of entries) {
+      writeInstances(ref.current, byKind[kind], (t, p) => {
+        t.position.set(p.position[0], y, p.position[1]);
+        t.rotation.set(flat ? Math.PI / 2 : 0, p.rotation, 0);
+        t.scale.set(p.scale[0], 1, p.scale[1]);
       });
-      mesh.instanceMatrix.needsUpdate = true;
-    };
-
-    write(brickRef, "brick-impression", 0.515);
-    write(gateRef, "gate-cue", 0.57);
-    write(medallionRef, "tile-medallion", 0.535);
-    write(swirlRef, "water-swirl", 0.55, true);
+    }
   }, [byKind]);
 
   return (
@@ -424,7 +373,7 @@ function QinBoardOrnaments() {
       <instancedMesh
         ref={brickRef}
         args={[undefined, undefined, byKind["brick-impression"].length]}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
       >
         <boxGeometry args={[1, 0.025, 1]} />
         <meshStandardMaterial color={QIN_DIORAMA_THEME.materials.blackLacquer} roughness={0.8} />
@@ -432,7 +381,7 @@ function QinBoardOrnaments() {
       <instancedMesh
         ref={gateRef}
         args={[undefined, undefined, byKind["gate-cue"].length]}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
       >
         <boxGeometry args={[1, 0.14, 1, 2, 1, 2]} />
         <meshStandardMaterial
@@ -444,7 +393,7 @@ function QinBoardOrnaments() {
       <instancedMesh
         ref={medallionRef}
         args={[undefined, undefined, byKind["tile-medallion"].length]}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
       >
         <cylinderGeometry args={[1, 1, 0.055, 12]} />
         <meshStandardMaterial color={QIN_DIORAMA_THEME.materials.chalk} roughness={0.88} />
@@ -452,7 +401,7 @@ function QinBoardOrnaments() {
       <instancedMesh
         ref={swirlRef}
         args={[undefined, undefined, byKind["water-swirl"].length]}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
       >
         <torusGeometry args={[0.7, 0.12, 5, 18, Math.PI * 1.55]} />
         <meshStandardMaterial
