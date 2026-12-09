@@ -1,9 +1,11 @@
 "use client";
 
-import { OrbitControls } from "@react-three/drei";
+/* oxlint-disable react/no-unknown-property -- R3F scene graph props are valid custom JSX properties. */
+
 import { useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 export type BoardView = "battle" | "overhead";
 export type BoardViewSide = "red" | "black";
@@ -73,15 +75,36 @@ export function BoardCamera({
   side: BoardViewSide;
   view: BoardView;
 }) {
+  const { camera, events, get, gl, invalidate, set } = useThree();
+  const domElement = (events.connected as HTMLElement | undefined) ?? gl.domElement;
+  const controls = useMemo(() => new OrbitControls(camera), [camera]);
+
+  useFrame(() => {
+    if (controls.enabled) controls.update();
+  }, -1);
+
+  useEffect(() => {
+    controls.connect(domElement);
+    const onChange = () => invalidate();
+    controls.addEventListener("change", onChange);
+    const previous = get().controls;
+    set({ controls });
+    return () => {
+      controls.removeEventListener("change", onChange);
+      set({ controls: previous });
+      controls.dispose();
+    };
+  }, [controls, domElement, get, invalidate, set]);
+
   return (
     <>
       <CameraRig reducedMotion={reducedMotion} side={side} view={view} />
-      <OrbitControls
+      <primitive
+        object={controls}
         autoRotate={autoTour && view === "battle"}
         autoRotateSpeed={0.35}
         dampingFactor={0.05}
         enableDamping
-        makeDefault
         maxDistance={34}
         // Overhead uses Z as up; the battle view's Y-up limit fights its destination.
         maxPolarAngle={view === "overhead" ? Math.PI : Math.PI * 0.48}

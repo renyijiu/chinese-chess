@@ -1,6 +1,5 @@
 "use client";
 
-import Image from "next/image";
 import { useState } from "react";
 
 import type { OnlineMatchSessionSnapshot } from "./OnlineMatchSession";
@@ -157,11 +156,11 @@ export function SignalingWizard({
           ) : null}
           {qrDataUrl ? (
             <figure className="online-signal-qr">
-              <Image
+              {/* oxlint-disable-next-line nextjs/no-img-element -- In-memory QR data URL cannot use Next image optimization. */}
+              <img
                 alt={`${role === "host" ? "邀请" : "回复"}文本二维码`}
                 height={280}
                 src={qrDataUrl}
-                unoptimized
                 width={280}
               />
               <figcaption>二维码里同样有临时网络信息，只给本局好友看。</figcaption>

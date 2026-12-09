@@ -54,36 +54,43 @@ export type MasterEngineAssetLoaderOptions = Readonly<{
 }>;
 
 const inFlightLoads = new WeakMap<object, Map<string, Promise<VerifiedMasterAssets>>>();
-
 const SHA256 = /^[a-f0-9]{64}$/;
+const RUNTIME_FILE_KEYS = ["name", "role", "mimeType", "bytes", "sha256"] as const;
+const MANIFEST_KEYS = [
+  "schema",
+  "engineId",
+  "version",
+  "license",
+  "variant",
+  "runtimeBaseUrl",
+  "requirements",
+  "runtimeFiles",
+  "provenance",
+] as const;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
-  const actual = Object.keys(value).sort();
-  const wanted = [...expected].sort();
-  return actual.length === wanted.length && actual.every((key, index) => key === wanted[index]);
-}
+const exactKeys = (value: Record<string, unknown>, expected: readonly string[]): boolean =>
+  Object.keys(value).length === expected.length &&
+  expected.every((key) => Object.hasOwn(value, key));
 
 function parseRuntimeFile(value: unknown): MasterRuntimeFile {
-  if (!isRecord(value) || !exactKeys(value, ["name", "role", "mimeType", "bytes", "sha256"])) {
+  if (!isRecord(value) || !exactKeys(value, RUNTIME_FILE_KEYS)) {
     throw new Error("Master manifest contains an invalid runtime file record.");
   }
   if (
     typeof value.name !== "string" ||
-    value.name.includes("/") ||
-    value.name.includes("\\") ||
-    value.name.includes("..") ||
+    /[/\\]|\.\./.test(value.name) ||
     typeof value.role !== "string" ||
     typeof value.mimeType !== "string" ||
     !Number.isInteger(value.bytes) ||
     (value.bytes as number) <= 0 ||
     typeof value.sha256 !== "string" ||
     !SHA256.test(value.sha256)
-  )
+  ) {
     throw new Error("Master manifest contains unsafe runtime metadata.");
+  }
   return Object.freeze({
     name: value.name,
     role: value.role,
@@ -95,19 +102,9 @@ function parseRuntimeFile(value: unknown): MasterRuntimeFile {
 
 export function parseMasterEngineManifest(value: unknown): MasterEngineManifest {
   if (!isRecord(value)) throw new Error("Master engine manifest is not an object.");
-  const requiredKeys = [
-    "schema",
-    "engineId",
-    "version",
-    "license",
-    "variant",
-    "runtimeBaseUrl",
-    "requirements",
-    "runtimeFiles",
-    "provenance",
-  ];
-  if (!exactKeys(value, requiredKeys))
+  if (!exactKeys(value, MANIFEST_KEYS)) {
     throw new Error("Master engine manifest fields differ from v1.");
+  }
   if (
     value.schema !== "xiangqi-engine-assets/v1" ||
     value.engineId !== "fairy-stockfish-nnue" ||
@@ -118,8 +115,9 @@ export function parseMasterEngineManifest(value: unknown): MasterEngineManifest 
     !isRecord(value.requirements) ||
     Object.values(value.requirements).some((requirement) => requirement !== true) ||
     !Array.isArray(value.runtimeFiles)
-  )
+  ) {
     throw new Error("Master engine manifest identity or capability contract is invalid.");
+  }
 
   const runtimeFiles = value.runtimeFiles.map(parseRuntimeFile);
   const names = new Set(runtimeFiles.map((file) => file.name));
@@ -143,19 +141,18 @@ async function defaultDigest(bytes: ArrayBuffer): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function normalizedMime(value: string | null): string {
-  return (
-    value
-      ?.trim()
-      .toLowerCase()
-      .replace(/\s*;\s*/g, "; ") ?? ""
-  );
-}
+const normalizedMime = (value: string | null): string =>
+  value
+    ?.trim()
+    .toLowerCase()
+    .replace(/\s*;\s*/g, "; ") ?? "";
+
+const runtimeUrl = (origin: string, manifest: MasterEngineManifest, name: string): string =>
+  new URL(name, new URL(manifest.runtimeBaseUrl, origin)).href;
 
 async function fetchWithTimeout<T>(
   fetcher: NonNullable<MasterEngineAssetLoaderOptions["fetcher"]>,
   input: RequestInfo | URL,
-  init: RequestInit,
   timeoutMs: number,
   consume: (response: Response) => Promise<T>,
 ): Promise<T> {
@@ -169,7 +166,11 @@ async function fetchWithTimeout<T>(
   });
   try {
     return await Promise.race([
-      fetcher(input, { ...init, signal: controller.signal }).then(consume),
+      fetcher(input, {
+        cache: "no-cache",
+        credentials: "same-origin",
+        signal: controller.signal,
+      }).then(consume),
       timeout,
     ]);
   } finally {
@@ -208,22 +209,6 @@ function resolveBaseUrl(baseUrl?: string): string {
   throw new Error("Master engine loading requires an explicit same-origin base URL.");
 }
 
-function cacheKey(origin: string, manifest: MasterEngineManifest, manifestHash: string): string {
-  return `${MASTER_ENGINE_CACHE_PREFIX}${manifest.engineId}:${manifest.version}:${manifestHash}`;
-}
-
-async function deleteEngineCaches(
-  cacheStorage: MasterCacheStorageLike,
-  keep: string | null,
-): Promise<void> {
-  const cacheNames = await cacheStorage.keys();
-  await Promise.all(
-    cacheNames
-      .filter((name) => name.startsWith(MASTER_ENGINE_CACHE_PREFIX) && name !== keep)
-      .map((name) => cacheStorage.delete(name)),
-  );
-}
-
 async function readCompleteCache(
   cache: MasterCacheLike,
   origin: string,
@@ -231,28 +216,28 @@ async function readCompleteCache(
   digest: (bytes: ArrayBuffer) => Promise<string>,
 ): Promise<Map<string, ArrayBuffer> | null> {
   const values = new Map<string, ArrayBuffer>();
-  let present = 0;
   for (const record of manifest.runtimeFiles) {
-    const url = new URL(record.name, new URL(manifest.runtimeBaseUrl, origin)).href;
-    const response = await cache.match(url);
-    if (!response) continue;
-    present += 1;
+    const response = await cache.match(runtimeUrl(origin, manifest, record.name));
+    if (!response) return null;
     try {
       values.set(record.name, await verifyRuntimeResponse(response, record, digest));
     } catch {
       return null;
     }
   }
-  return present === manifest.runtimeFiles.length ? values : null;
+  return values;
 }
 
 function pickRequiredFiles(values: Map<string, ArrayBuffer>): VerifiedMasterAssets["files"] {
-  const entries = REQUIRED_ENGINE_FILES.map((name) => {
-    const bytes = values.get(name);
-    if (!bytes) throw new Error(`Verified Master assets are missing ${name}.`);
-    return [name, bytes] as const;
-  });
-  return Object.freeze(Object.fromEntries(entries)) as VerifiedMasterAssets["files"];
+  return Object.freeze(
+    Object.fromEntries(
+      REQUIRED_ENGINE_FILES.map((name) => {
+        const bytes = values.get(name);
+        if (!bytes) throw new Error(`Verified Master assets are missing ${name}.`);
+        return [name, bytes] as const;
+      }),
+    ),
+  ) as VerifiedMasterAssets["files"];
 }
 
 async function loadVerifiedMasterAssetsUnshared(
@@ -270,10 +255,6 @@ async function loadVerifiedMasterAssetsUnshared(
   const manifestBytes = await fetchWithTimeout(
     fetcher,
     manifestUrl,
-    {
-      cache: "no-cache",
-      credentials: "same-origin",
-    },
     fetchTimeoutMs,
     async (response) => {
       if (!response.ok) throw new Error(`Master manifest returned HTTP ${response.status}.`);
@@ -295,27 +276,26 @@ async function loadVerifiedMasterAssetsUnshared(
   if (manifestHash !== MASTER_ENGINE_MANIFEST_SHA256) {
     throw new Error("Master engine manifest SHA-256 differs from the audited release.");
   }
-  const name = cacheKey(origin, manifest, manifestHash);
-  await deleteEngineCaches(cacheStorage, name);
+  const name = `${MASTER_ENGINE_CACHE_PREFIX}${manifest.engineId}:${manifest.version}:${manifestHash}`;
+  const cacheNames = await cacheStorage.keys();
+  await Promise.all(
+    cacheNames
+      .filter((entry) => entry.startsWith(MASTER_ENGINE_CACHE_PREFIX) && entry !== name)
+      .map((entry) => cacheStorage.delete(entry)),
+  );
 
-  const existingCache = await cacheStorage.open(name);
-  const cached = await readCompleteCache(existingCache, origin, manifest, digest);
+  const cached = await readCompleteCache(await cacheStorage.open(name), origin, manifest, digest);
   if (cached) {
     return Object.freeze({ cacheName: name, manifest, files: pickRequiredFiles(cached) });
   }
 
-  // Any partial or corrupt generation is removed in full. Source responses are
-  // verified in memory before a new cache is opened, so failures cannot leave a
-  // cache that looks complete on the next activation.
   await cacheStorage.delete(name);
   const fetched = new Map<string, ArrayBuffer>();
   try {
     for (const record of manifest.runtimeFiles) {
-      const url = new URL(record.name, new URL(manifest.runtimeBaseUrl, origin)).href;
       const bytes = await fetchWithTimeout(
         fetcher,
-        url,
-        { cache: "no-cache", credentials: "same-origin" },
+        runtimeUrl(origin, manifest, record.name),
         fetchTimeoutMs,
         (response) => verifyRuntimeResponse(response, record, digest),
       );
@@ -323,11 +303,9 @@ async function loadVerifiedMasterAssetsUnshared(
     }
     const cache = await cacheStorage.open(name);
     for (const record of manifest.runtimeFiles) {
-      const url = new URL(record.name, new URL(manifest.runtimeBaseUrl, origin)).href;
-      const bytes = fetched.get(record.name)!;
       await cache.put(
-        url,
-        new Response(bytes.slice(0), {
+        runtimeUrl(origin, manifest, record.name),
+        new Response(fetched.get(record.name)!.slice(0), {
           headers: { "content-type": record.mimeType },
         }),
       );
@@ -337,16 +315,6 @@ async function loadVerifiedMasterAssetsUnshared(
     throw error;
   }
   return Object.freeze({ cacheName: name, manifest, files: pickRequiredFiles(fetched) });
-}
-
-function cloneVerifiedAssets(assets: VerifiedMasterAssets): VerifiedMasterAssets {
-  return Object.freeze({
-    cacheName: assets.cacheName,
-    manifest: assets.manifest,
-    files: Object.freeze(
-      Object.fromEntries(REQUIRED_ENGINE_FILES.map((name) => [name, assets.files[name].slice(0)])),
-    ) as VerifiedMasterAssets["files"],
-  });
 }
 
 export async function loadVerifiedMasterAssets(
@@ -370,5 +338,12 @@ export async function loadVerifiedMasterAssets(
       })
       .catch(() => undefined);
   }
-  return cloneVerifiedAssets(await pending);
+  const assets = await pending;
+  return Object.freeze({
+    cacheName: assets.cacheName,
+    manifest: assets.manifest,
+    files: Object.freeze(
+      Object.fromEntries(REQUIRED_ENGINE_FILES.map((name) => [name, assets.files[name].slice(0)])),
+    ) as VerifiedMasterAssets["files"],
+  });
 }

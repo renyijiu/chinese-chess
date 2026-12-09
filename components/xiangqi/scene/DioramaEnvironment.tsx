@@ -32,23 +32,33 @@ import {
 } from "./diorama-environment";
 import { QIN_DIORAMA_THEME } from "./scene-theme";
 
-type LayerBoundaryProps = {
-  children: ReactNode;
-  fallback: ReactNode;
-  layer: string;
+const NO_RAYCAST = () => null;
+const EMPTY_PLACEMENTS: readonly DioramaPropPlacement[] = [];
+const SKY_VERTEX_SHADER = `varying vec3 vWorldPosition;
+void main(){vec4 wp=modelMatrix*vec4(position,1.0);vWorldPosition=wp.xyz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`;
+const SKY_FRAGMENT_SHADER = `uniform vec3 bottomColor;uniform vec3 topColor;varying vec3 vWorldPosition;
+void main(){gl_FragColor=vec4(mix(bottomColor,topColor,smoothstep(-12.0,32.0,vWorldPosition.y)),1.0);}`;
+
+type StaticPropKind = "wall" | "pit-corridor" | "mound" | "tent";
+const STATIC_PROP_KINDS: readonly StaticPropKind[] = ["wall", "pit-corridor", "mound", "tent"];
+const STATIC_PROP_COLOR: Readonly<Record<StaticPropKind, number>> = {
+  wall: QIN_DIORAMA_THEME.materials.firedClayLight,
+  "pit-corridor": QIN_DIORAMA_THEME.materials.firedClayShadow,
+  mound: QIN_DIORAMA_THEME.materials.firedClay,
+  tent: QIN_DIORAMA_THEME.materials.firedClayLight,
 };
 
-class EnvironmentLayerBoundary extends Component<LayerBoundaryProps, { failed: boolean }> {
+class EnvironmentLayerBoundary extends Component<
+  { children: ReactNode; fallback: ReactNode; layer: string },
+  { failed: boolean }
+> {
   state = { failed: false };
-
   static getDerivedStateFromError() {
     return { failed: true };
   }
-
   componentDidCatch(error: Error) {
     console.warn(`Optional Qin diorama layer degraded: ${this.props.layer}`, error);
   }
-
   render() {
     return this.state.failed ? this.props.fallback : this.props.children;
   }
@@ -66,6 +76,8 @@ function LayerStatusSignal({
 }
 
 function QinGradientSky() {
+  const getThree = useThree((state) => state.get);
+  const invalidate = useThree((state) => state.invalidate);
   const uniforms = useMemo(
     () => ({
       bottomColor: { value: new THREE.Color(QIN_DIORAMA_THEME.environment.fog) },
@@ -73,44 +85,6 @@ function QinGradientSky() {
     }),
     [],
   );
-  return (
-    <mesh
-      frustumCulled={false}
-      name="qin-theme-gradient-fallback"
-      raycast={() => null}
-      renderOrder={-2000}
-    >
-      <sphereGeometry args={[78, 32, 18]} />
-      <shaderMaterial
-        depthWrite={false}
-        fog={false}
-        fragmentShader={`
-          uniform vec3 bottomColor;
-          uniform vec3 topColor;
-          varying vec3 vWorldPosition;
-          void main() {
-            float heightMix = smoothstep(-12.0, 32.0, vWorldPosition.y);
-            gl_FragColor = vec4(mix(bottomColor, topColor, heightMix), 1.0);
-          }
-        `}
-        side={THREE.BackSide}
-        uniforms={uniforms}
-        vertexShader={`
-          varying vec3 vWorldPosition;
-          void main() {
-            vec4 worldPosition = modelMatrix * vec4(position, 1.0);
-            vWorldPosition = worldPosition.xyz;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }
-        `}
-      />
-    </mesh>
-  );
-}
-
-function QinSceneAtmosphere() {
-  const getThree = useThree((state) => state.get);
-  const invalidate = useThree((state) => state.invalidate);
 
   useLayoutEffect(() => {
     const scene = getThree().scene;
@@ -126,7 +100,25 @@ function QinSceneAtmosphere() {
       if (scene.fog === fog) scene.fog = previousFog;
     };
   }, [getThree, invalidate]);
-  return <QinGradientSky />;
+
+  return (
+    <mesh
+      frustumCulled={false}
+      name="qin-theme-gradient-fallback"
+      raycast={NO_RAYCAST}
+      renderOrder={-2000}
+    >
+      <sphereGeometry args={[78, 32, 18]} />
+      <shaderMaterial
+        depthWrite={false}
+        fog={false}
+        fragmentShader={SKY_FRAGMENT_SHADER}
+        side={THREE.BackSide}
+        uniforms={uniforms}
+        vertexShader={SKY_VERTEX_SHADER}
+      />
+    </mesh>
+  );
 }
 
 function QinPanorama({
@@ -144,8 +136,7 @@ function QinPanorama({
     let ownedTexture: THREE.Texture | null = null;
     let publishedActive = false;
     onStatus("loading");
-    const loader = new THREE.TextureLoader();
-    loader.load(
+    new THREE.TextureLoader().load(
       url,
       (loaded) => {
         ownedTexture = loaded;
@@ -185,7 +176,7 @@ function QinPanorama({
     <mesh
       frustumCulled={false}
       name="qin-diorama-panorama"
-      raycast={() => null}
+      raycast={NO_RAYCAST}
       renderOrder={-1000}
     >
       <sphereGeometry args={[76, 48, 24]} />
@@ -194,17 +185,28 @@ function QinPanorama({
   );
 }
 
-type StaticPropKind = "wall" | "pit-corridor" | "mound" | "tent";
+function writeMatrices<T>(
+  mesh: THREE.InstancedMesh | null,
+  placements: readonly T[],
+  transformPlacement: (target: THREE.Object3D, placement: T, index: number) => void,
+  transform = new THREE.Object3D(),
+) {
+  if (!mesh) return;
+  placements.forEach((placement, index) => {
+    transformPlacement(transform, placement, index);
+    transform.updateMatrix();
+    mesh.setMatrixAt(index, transform.matrix);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+}
 
 function makePropGeometry(kind: StaticPropKind) {
   if (kind === "wall" || kind === "pit-corridor") {
     return new RoundedBoxGeometry(1, 1, 1, 2, kind === "wall" ? 0.16 : 0.09);
   }
-  if (kind === "mound") {
-    return new THREE.SphereGeometry(1, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2);
-  }
-  if (kind === "tent") return new THREE.ConeGeometry(1, 1, 4, 1);
-  return new THREE.BoxGeometry(1, 1, 1);
+  return kind === "mound"
+    ? new THREE.SphereGeometry(1, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2)
+    : new THREE.ConeGeometry(1, 1, 4, 1);
 }
 
 function StaticPropInstances({
@@ -226,14 +228,7 @@ function StaticPropInstances({
       transform.scale.set(...placement.scale);
     });
   }, [placements]);
-
   useEffect(() => () => geometry.dispose(), [geometry]);
-  const color =
-    kind === "pit-corridor"
-      ? QIN_DIORAMA_THEME.materials.firedClayShadow
-      : kind === "mound"
-        ? QIN_DIORAMA_THEME.materials.firedClay
-        : QIN_DIORAMA_THEME.materials.firedClayLight;
 
   return (
     <instancedMesh
@@ -241,50 +236,22 @@ function StaticPropInstances({
       args={[geometry, undefined, placements.length]}
       castShadow={castShadow}
       name={`qin-diorama-${kind}s`}
-      raycast={() => null}
+      raycast={NO_RAYCAST}
       receiveShadow
     >
-      <meshStandardMaterial color={color} metalness={0.01} roughness={0.9} />
+      <meshStandardMaterial color={STATIC_PROP_COLOR[kind]} metalness={0.01} roughness={0.9} />
     </instancedMesh>
   );
-}
-
-function writeMatrices<T>(
-  mesh: THREE.InstancedMesh | null,
-  placements: readonly T[],
-  transformPlacement: (target: THREE.Object3D, placement: T, index: number) => void,
-  transform = new THREE.Object3D(),
-) {
-  if (!mesh) return;
-  placements.forEach((placement, index) => {
-    transformPlacement(transform, placement, index);
-    transform.updateMatrix();
-    mesh.setMatrixAt(index, transform.matrix);
-  });
-  mesh.instanceMatrix.needsUpdate = true;
 }
 
 function GateDetails({ placements }: { placements: readonly DioramaPropPlacement[] }) {
   const parts = useMemo(
     () =>
-      placements.flatMap((placement) => {
-        const [x, y, z] = placement.position;
-        const [width, height, depth] = placement.scale;
-        return [
-          {
-            position: [x - width * 0.38, y + height * 0.38, z] as const,
-            scale: [width * 0.17, height, depth] as const,
-          },
-          {
-            position: [x + width * 0.38, y + height * 0.38, z] as const,
-            scale: [width * 0.17, height, depth] as const,
-          },
-          {
-            position: [x, y + height * 0.78, z] as const,
-            scale: [width, height * 0.18, depth * 1.2] as const,
-          },
-        ];
-      }),
+      placements.flatMap(({ position: [x, y, z], scale: [w, h, d] }) => [
+        { position: [x - w * 0.38, y + h * 0.38, z] as const, scale: [w * 0.17, h, d] as const },
+        { position: [x + w * 0.38, y + h * 0.38, z] as const, scale: [w * 0.17, h, d] as const },
+        { position: [x, y + h * 0.78, z] as const, scale: [w, h * 0.18, d * 1.2] as const },
+      ]),
     [placements],
   );
   const meshRef = useRef<THREE.InstancedMesh>(null);
@@ -301,7 +268,7 @@ function GateDetails({ placements }: { placements: readonly DioramaPropPlacement
       ref={meshRef}
       args={[undefined, undefined, parts.length]}
       name="qin-gate-cues"
-      raycast={() => null}
+      raycast={NO_RAYCAST}
     >
       <boxGeometry />
       <meshStandardMaterial color={QIN_DIORAMA_THEME.materials.blackLacquer} roughness={0.78} />
@@ -314,26 +281,17 @@ function CampDetails({
   animateLights,
   dynamicLightStrategy,
   onDegraded,
-  placements,
+  byKind,
 }: {
   animateFlags: boolean;
   animateLights: boolean;
   dynamicLightStrategy: QualityProfile["environment"]["dynamicLightStrategy"];
   onDegraded: () => void;
-  placements: readonly DioramaPropPlacement[];
+  byKind: ReadonlyMap<DioramaPropKind, readonly DioramaPropPlacement[]>;
 }) {
-  const flames = useMemo(
-    () => placements.filter((placement) => placement.kind === "brazier"),
-    [placements],
-  );
-  const banners = useMemo(
-    () => placements.filter((placement) => placement.kind === "banner"),
-    [placements],
-  );
-  const racks = useMemo(
-    () => placements.filter((placement) => placement.kind === "weapon-rack"),
-    [placements],
-  );
+  const flames = byKind.get("brazier") ?? EMPTY_PLACEMENTS;
+  const banners = byKind.get("banner") ?? EMPTY_PLACEMENTS;
+  const racks = byKind.get("weapon-rack") ?? EMPTY_PLACEMENTS;
   const brazierRef = useRef<THREE.InstancedMesh>(null);
   const flameRef = useRef<THREE.InstancedMesh>(null);
   const poleRef = useRef<THREE.InstancedMesh>(null);
@@ -349,15 +307,11 @@ function CampDetails({
       writeMatrices(
         flameRef.current,
         flames,
-        (transform, placement, index) => {
-          const pulse = 1 + Math.sin(elapsed * 5.1 + index * 1.7) * 0.09;
-          transform.position.set(
-            placement.position[0],
-            placement.position[1] + 0.52,
-            placement.position[2],
-          );
-          transform.rotation.set(0, elapsed * 0.35 + index, 0);
-          transform.scale.set(0.17 / pulse, 0.58 * pulse, 0.17 / pulse);
+        (t, p, i) => {
+          const pulse = 1 + Math.sin(elapsed * 5.1 + i * 1.7) * 0.09;
+          t.position.set(p.position[0], p.position[1] + 0.52, p.position[2]);
+          t.rotation.set(0, elapsed * 0.35 + i, 0);
+          t.scale.set(0.17 / pulse, 0.58 * pulse, 0.17 / pulse);
         },
         matrixTransform,
       );
@@ -369,15 +323,10 @@ function CampDetails({
       writeMatrices(
         flagRef.current,
         banners,
-        (transform, placement, index) => {
-          const flutter = Math.sin(elapsed * 1.35 + index * 2.1) * 0.08;
-          transform.position.set(
-            placement.position[0] + 0.36,
-            placement.position[1] + 1.65,
-            placement.position[2],
-          );
-          transform.rotation.set(0, placement.rotation + flutter, 0);
-          transform.scale.set(0.72, 1.08, 0.05);
+        (t, p, i) => {
+          t.position.set(p.position[0] + 0.36, p.position[1] + 1.65, p.position[2]);
+          t.rotation.set(0, p.rotation + Math.sin(elapsed * 1.35 + i * 2.1) * 0.08, 0);
+          t.scale.set(0.72, 1.08, 0.05);
         },
         matrixTransform,
       );
@@ -386,22 +335,14 @@ function CampDetails({
   );
 
   useLayoutEffect(() => {
-    writeMatrices(brazierRef.current, flames, (transform, placement) => {
-      transform.position.set(
-        placement.position[0],
-        placement.position[1] + 0.19,
-        placement.position[2],
-      );
-      transform.scale.set(1, 1, 1);
+    writeMatrices(brazierRef.current, flames, (t, p) => {
+      t.position.set(p.position[0], p.position[1] + 0.19, p.position[2]);
+      t.scale.set(1, 1, 1);
     });
-    writeMatrices(poleRef.current, banners, (transform, placement) => {
-      transform.position.set(
-        placement.position[0],
-        placement.position[1] + 1.32,
-        placement.position[2],
-      );
-      transform.rotation.set(0, placement.rotation, 0);
-      transform.scale.set(1, 1, 1);
+    writeMatrices(poleRef.current, banners, (t, p) => {
+      t.position.set(p.position[0], p.position[1] + 1.32, p.position[2]);
+      t.rotation.set(0, p.rotation, 0);
+      t.scale.set(1, 1, 1);
     });
     updateFlames(0);
     updateFlags(0);
@@ -411,8 +352,9 @@ function CampDetails({
   useScheduledFrame(
     (elapsed) => {
       lightGroupRef.current?.children.forEach((child, index) => {
-        if (child instanceof THREE.PointLight)
+        if (child instanceof THREE.PointLight) {
           child.intensity = 10 + Math.sin(elapsed * 4.4 + index * 1.8) * 1.8;
+        }
       });
     },
     animateLights && dynamicLightStrategy === "animated",
@@ -426,7 +368,7 @@ function CampDetails({
           <instancedMesh
             ref={brazierRef}
             args={[undefined, undefined, flames.length]}
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             <cylinderGeometry args={[0.19, 0.27, 0.42, 8]} />
             <meshStandardMaterial
@@ -438,7 +380,7 @@ function CampDetails({
           <instancedMesh
             ref={flameRef}
             args={[undefined, undefined, flames.length]}
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             <coneGeometry args={[1, 1, 7]} />
             <meshBasicMaterial
@@ -448,14 +390,14 @@ function CampDetails({
           </instancedMesh>
           {dynamicLightStrategy !== "none" ? (
             <group ref={lightGroupRef}>
-              {flames.slice(0, 2).map((placement, index) => (
+              {flames.slice(0, 2).map((p, index) => (
                 <pointLight
-                  key={`${placement.position.join(":")}:${index}`}
+                  key={`${p.position.join(":")}:${index}`}
                   color={QIN_DIORAMA_THEME.environment.brazierLight}
                   decay={2}
                   distance={4.4}
                   intensity={10}
-                  position={[placement.position[0], 1.25, placement.position[2]]}
+                  position={[p.position[0], 1.25, p.position[2]]}
                 />
               ))}
             </group>
@@ -467,7 +409,7 @@ function CampDetails({
           <instancedMesh
             ref={poleRef}
             args={[undefined, undefined, banners.length]}
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             <cylinderGeometry args={[0.035, 0.055, 3.1, 7]} />
             <meshStandardMaterial
@@ -479,7 +421,7 @@ function CampDetails({
           <instancedMesh
             ref={flagRef}
             args={[undefined, undefined, banners.length]}
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             <boxGeometry />
             <meshStandardMaterial color={QIN_DIORAMA_THEME.accents.cinnabar} roughness={0.9} />
@@ -492,14 +434,14 @@ function CampDetails({
           position={placement.position}
           rotation={[0, placement.rotation, 0]}
         >
-          <mesh raycast={() => null} position={[0, 0.5, 0]}>
+          <mesh raycast={NO_RAYCAST} position={[0, 0.5, 0]}>
             <boxGeometry args={[1.1, 0.1, 0.1]} />
             <meshStandardMaterial color={QIN_DIORAMA_THEME.materials.agedBronze} roughness={0.72} />
           </mesh>
           {[-0.42, 0, 0.42].map((x) => (
             <mesh
               key={x}
-              raycast={() => null}
+              raycast={NO_RAYCAST}
               position={[x, 0.72, 0]}
               rotation={[0, 0, x === 0 ? 0 : x * 0.28]}
             >
@@ -529,12 +471,12 @@ function DustMotes({
   const pointsRef = useRef<THREE.Points>(null);
   const positions = useMemo(() => {
     const values = new Float32Array(density * 3);
-    for (let index = 0; index < density; index += 1) {
-      const angle = index * 2.399963;
-      const radius = 7.2 + (index % 11) * 0.42;
-      values[index * 3] = Math.cos(angle) * radius;
-      values[index * 3 + 1] = 0.8 + (index % 9) * 0.31;
-      values[index * 3 + 2] = Math.sin(angle) * radius;
+    for (let i = 0; i < density; i += 1) {
+      const angle = i * 2.399963;
+      const radius = 7.2 + (i % 11) * 0.42;
+      values[i * 3] = Math.cos(angle) * radius;
+      values[i * 3 + 1] = 0.8 + (i % 9) * 0.31;
+      values[i * 3 + 2] = Math.sin(angle) * radius;
     }
     return values;
   }, [density]);
@@ -552,7 +494,7 @@ function DustMotes({
 
   if (density === 0) return null;
   return (
-    <points ref={pointsRef} raycast={() => null}>
+    <points ref={pointsRef} raycast={NO_RAYCAST}>
       <bufferGeometry>
         <bufferAttribute attach="attributes-position" args={[positions, 3]} />
       </bufferGeometry>
@@ -576,43 +518,34 @@ function DioramaPropLayer({
   onStatus: (status: EnvironmentLayerStatus) => void;
   quality: QualityProfile;
 }) {
-  const placements = useMemo(
-    () => getDioramaPropPlacements(quality.environment.detailLevel),
-    [quality.environment.detailLevel],
-  );
   const byKind = useMemo(() => {
     const grouped = new Map<DioramaPropKind, DioramaPropPlacement[]>();
-    placements.forEach((placement) => {
-      const group = grouped.get(placement.kind) ?? [];
-      group.push(placement);
-      grouped.set(placement.kind, group);
-    });
+    for (const placement of getDioramaPropPlacements(quality.environment.detailLevel)) {
+      const list = grouped.get(placement.kind);
+      if (list) list.push(placement);
+      else grouped.set(placement.kind, [placement]);
+    }
     return grouped;
-  }, [placements]);
+  }, [quality.environment.detailLevel]);
   const castShadow = quality.environment.shadowStrategy !== "none";
   const reportMotionFailure = useCallback(() => onStatus("degraded"), [onStatus]);
 
   useEffect(() => onStatus("ready"), [onStatus]);
   return (
     <group name={`qin-diorama-props-detail-${quality.environment.detailLevel}`}>
-      {(["wall", "pit-corridor", "mound", "tent"] as const).map((kind) => {
-        const kindPlacements = byKind.get(kind) ?? [];
-        return kindPlacements.length > 0 ? (
-          <StaticPropInstances
-            key={kind}
-            castShadow={castShadow}
-            kind={kind}
-            placements={kindPlacements}
-          />
+      {STATIC_PROP_KINDS.map((kind) => {
+        const list = byKind.get(kind);
+        return list?.length ? (
+          <StaticPropInstances key={kind} castShadow={castShadow} kind={kind} placements={list} />
         ) : null;
       })}
       <GateDetails placements={byKind.get("gate") ?? []} />
       <CampDetails
         animateFlags={animate && quality.environment.motion.flags}
         animateLights={animate && quality.environment.motion.dynamicLightUpdates}
+        byKind={byKind}
         dynamicLightStrategy={quality.environment.dynamicLightStrategy}
         onDegraded={reportMotionFailure}
-        placements={placements}
       />
       <DustMotes
         animate={animate && quality.environment.motion.dust}
@@ -640,7 +573,7 @@ export const DioramaEnvironment = memo(function DioramaEnvironment({
   useEffect(() => onStatusChange?.(status), [onStatusChange, status]);
   return (
     <>
-      <QinSceneAtmosphere />
+      <QinGradientSky />
       <hemisphereLight
         args={[
           QIN_DIORAMA_THEME.environment.keyLight,

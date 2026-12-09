@@ -17,8 +17,22 @@ import {
 } from "./combat-vfx-layout";
 import { getPieceVfxProfile, type VfxPayload } from "./piece-vfx-profiles";
 
-function clampedRange(value: number, start: number, end: number) {
-  return Math.min(1, Math.max(0, (value - start) / Math.max(0.001, end - start)));
+const NO_RAYCAST = () => null;
+const FLAT_ROTATION: readonly [number, number, number] = [-Math.PI / 2, 0, 0];
+
+const clampedRange = (value: number, start: number, end: number) =>
+  Math.min(1, Math.max(0, (value - start) / Math.max(0.001, end - start)));
+
+function AdditiveMaterial({ color }: { color: string }) {
+  return (
+    <meshBasicMaterial
+      blending={THREE.AdditiveBlending}
+      color={color}
+      depthTest={false}
+      depthWrite={false}
+      transparent
+    />
+  );
 }
 
 function PayloadGeometry({ payload }: { payload: VfxPayload }) {
@@ -44,19 +58,18 @@ function EffectParticles({
   useLayoutEffect(() => {
     if (!mesh.current) return;
     const transform = new THREE.Object3D();
-    for (let index = 0; index < 16; index += 1) {
-      const enabled = index < count;
-      const angle = index * 2.399;
-      const radius = 0.32 + (index % 5) * 0.04;
+    for (let i = 0; i < 16; i += 1) {
+      const angle = i * 2.399;
+      const radius = 0.32 + (i % 5) * 0.04;
       transform.position.set(
         Math.cos(angle) * radius,
-        0.05 + (index % 4) * 0.07,
+        0.05 + (i % 4) * 0.07,
         Math.sin(angle) * radius,
       );
       transform.rotation.set(angle * 0.4, angle, angle * 0.7);
-      transform.scale.setScalar(enabled ? 0.65 + (index % 3) * 0.16 : 0);
+      transform.scale.setScalar(i < count ? 0.65 + (i % 3) * 0.16 : 0);
       transform.updateMatrix();
-      mesh.current.setMatrixAt(index, transform.matrix);
+      mesh.current.setMatrixAt(i, transform.matrix);
     }
     mesh.current.instanceMatrix.needsUpdate = true;
   }, [count]);
@@ -67,7 +80,7 @@ function EffectParticles({
         ref={mesh}
         name="vfx-particle-mesh"
         args={[undefined, undefined, 16]}
-        raycast={() => null}
+        raycast={NO_RAYCAST}
         renderOrder={14}
       >
         <tetrahedronGeometry args={[0.055, 0]} />
@@ -123,14 +136,13 @@ export function PieceCombatVfx({
     () => toWorld.clone().add(new THREE.Vector3(0, 0.28, 0)),
     [toWorld],
   );
-  const direction = useMemo(() => toWorld.clone().sub(fromWorld), [fromWorld, toWorld]);
   const payloadQuaternion = useMemo(
     () =>
       new THREE.Quaternion().setFromUnitVectors(
         new THREE.Vector3(0, 1, 0),
-        direction.clone().normalize(),
+        toWorld.clone().sub(fromWorld).normalize(),
       ),
-    [direction],
+    [fromWorld, toWorld],
   );
   const particleCount = reducedMotion
     ? 0
@@ -228,8 +240,8 @@ export function PieceCombatVfx({
           <mesh
             renderOrder={12}
             name="vfx-telegraph-ring"
-            rotation={[-Math.PI / 2, 0, 0]}
-            raycast={() => null}
+            rotation={FLAT_ROTATION}
+            raycast={NO_RAYCAST}
           >
             <ringGeometry
               args={[
@@ -238,19 +250,13 @@ export function PieceCombatVfx({
                 angular ? 6 : role === "advisor" ? 8 : 32,
               ]}
             />
-            <meshBasicMaterial
-              blending={THREE.AdditiveBlending}
-              color={profile.colors.bright}
-              depthTest={false}
-              depthWrite={false}
-              transparent
-            />
+            <AdditiveMaterial color={profile.colors.bright} />
           </mesh>
           <mesh
             position={[0, 0.34, 0]}
             name="vfx-telegraph-halo"
-            rotation={[-Math.PI / 2, 0, 0]}
-            raycast={() => null}
+            rotation={FLAT_ROTATION}
+            raycast={NO_RAYCAST}
           >
             {role === "advisor" ? (
               <torusKnotGeometry args={[0.16, 0.01, 48, 5, 2, 3]} />
@@ -276,40 +282,34 @@ export function PieceCombatVfx({
                     ? [1, 1.25, 1]
                     : 1
             }
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             <PayloadGeometry payload={profile.payload} />
-            <meshBasicMaterial
-              blending={THREE.AdditiveBlending}
-              color={profile.colors.bright}
-              depthTest={false}
-              depthWrite={false}
-              transparent
-            />
+            <AdditiveMaterial color={profile.colors.bright} />
           </mesh>
           {role === "cannon" ? (
-            <mesh name="vfx-cannon-cap" position={[0, 0.36, 0]} raycast={() => null}>
-              <coneGeometry args={[0.065, 0.16, 8]} />
-              <meshStandardMaterial
-                color={profile.colors.bright}
-                emissive={profile.colors.core}
-                emissiveIntensity={0.16}
-                metalness={0.12}
-                roughness={0.72}
-                transparent
-              />
-            </mesh>
-          ) : null}
-          {role === "cannon" ? (
-            <mesh name="vfx-cannon-smoke" position={[0, -0.18, 0]} raycast={() => null}>
-              <dodecahedronGeometry args={[1, 0]} />
-              <meshStandardMaterial
-                color={profile.colors.smoke}
-                depthWrite={false}
-                roughness={1}
-                transparent
-              />
-            </mesh>
+            <>
+              <mesh name="vfx-cannon-cap" position={[0, 0.36, 0]} raycast={NO_RAYCAST}>
+                <coneGeometry args={[0.065, 0.16, 8]} />
+                <meshStandardMaterial
+                  color={profile.colors.bright}
+                  emissive={profile.colors.core}
+                  emissiveIntensity={0.16}
+                  metalness={0.12}
+                  roughness={0.72}
+                  transparent
+                />
+              </mesh>
+              <mesh name="vfx-cannon-smoke" position={[0, -0.18, 0]} raycast={NO_RAYCAST}>
+                <dodecahedronGeometry args={[1, 0]} />
+                <meshStandardMaterial
+                  color={profile.colors.smoke}
+                  depthWrite={false}
+                  roughness={1}
+                  transparent
+                />
+              </mesh>
+            </>
           ) : null}
         </group>
 
@@ -318,51 +318,33 @@ export function PieceCombatVfx({
             renderOrder={12}
             rotation={[-Math.PI / 2, 0, angular ? Math.PI / 4 : 0]}
             name="vfx-impact-ring"
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             <ringGeometry
               args={[COMBAT_VFX_RING_INNER_RADIUS, COMBAT_VFX_RING_OUTER_RADIUS, angular ? 6 : 32]}
             />
-            <meshBasicMaterial
-              blending={THREE.AdditiveBlending}
-              color={profile.colors.bright}
-              depthTest={false}
-              depthWrite={false}
-              transparent
-            />
+            <AdditiveMaterial color={profile.colors.bright} />
           </mesh>
           <group name="vfx-impact-hoops" position={[0, 0.5, 0]}>
-            <mesh name="vfx-impact-hoop-a" renderOrder={13} raycast={() => null}>
+            <mesh name="vfx-impact-hoop-a" renderOrder={13} raycast={NO_RAYCAST}>
               <torusGeometry args={[0.42, 0.028, 8, 32]} />
-              <meshBasicMaterial
-                blending={THREE.AdditiveBlending}
-                color={profile.colors.bright}
-                depthTest={false}
-                depthWrite={false}
-                transparent
-              />
+              <AdditiveMaterial color={profile.colors.bright} />
             </mesh>
             <mesh
               name="vfx-impact-hoop-b"
               renderOrder={13}
               rotation={[0, Math.PI / 2, 0]}
-              raycast={() => null}
+              raycast={NO_RAYCAST}
             >
               <torusGeometry args={[0.42, 0.028, 8, 32]} />
-              <meshBasicMaterial
-                blending={THREE.AdditiveBlending}
-                color={profile.colors.core}
-                depthTest={false}
-                depthWrite={false}
-                transparent
-              />
+              <AdditiveMaterial color={profile.colors.core} />
             </mesh>
           </group>
           <mesh
             position={[0, role === "elephant" ? 0.38 : 0.48, 0]}
             renderOrder={14}
             name="vfx-impact-core"
-            raycast={() => null}
+            raycast={NO_RAYCAST}
           >
             {role === "elephant" ? (
               <octahedronGeometry args={[1, 0]} />
@@ -371,13 +353,7 @@ export function PieceCombatVfx({
             ) : (
               <dodecahedronGeometry args={[1, 0]} />
             )}
-            <meshBasicMaterial
-              blending={THREE.AdditiveBlending}
-              color={profile.colors.core}
-              depthTest={false}
-              depthWrite={false}
-              transparent
-            />
+            <AdditiveMaterial color={profile.colors.core} />
           </mesh>
         </group>
         <EffectParticles
@@ -386,7 +362,6 @@ export function PieceCombatVfx({
           target={particleTarget}
         />
       </group>
-      {/* Keep the light count stable between actions as well as during impact. */}
       {quality.dynamicEffectLights ? (
         <pointLight
           color={profile.colors.bright}

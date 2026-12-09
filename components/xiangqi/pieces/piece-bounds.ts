@@ -1,10 +1,15 @@
 import * as THREE from "three";
 
-const groundOffsets = new WeakMap<THREE.Object3D, number>();
+export type PieceRestMetrics = Readonly<{
+  localY: number;
+  hitRadius: number;
+  hitHeight: number;
+}>;
 
-/** Prime immutable GLTF rest bounds before SkeletonUtils clones them for each actor. */
-export function preparePieceBounds(source: THREE.Object3D) {
-  const cached = groundOffsets.get(source);
+const restMetrics = new WeakMap<THREE.Object3D, PieceRestMetrics>();
+
+function computeMetrics(source: THREE.Object3D): PieceRestMetrics {
+  const cached = restMetrics.get(source);
   if (cached !== undefined) return cached;
 
   source.updateMatrixWorld(true);
@@ -13,7 +18,23 @@ export function preparePieceBounds(source: THREE.Object3D) {
       child.computeBoundingSphere();
     }
   });
-  const localY = -new THREE.Box3().setFromObject(source).min.y;
-  groundOffsets.set(source, localY);
-  return localY;
+  const box = new THREE.Box3().setFromObject(source);
+  const size = box.getSize(new THREE.Vector3());
+  const metrics: PieceRestMetrics = {
+    localY: -box.min.y,
+    hitRadius: Math.max(0.32, Math.min(0.48, Math.max(size.x, size.z) * 0.5)),
+    hitHeight: Math.max(0.6, size.y),
+  };
+  restMetrics.set(source, metrics);
+  return metrics;
+}
+
+/** Prime immutable GLTF rest bounds before SkeletonUtils clones them for each actor. */
+export function preparePieceBounds(source: THREE.Object3D): number {
+  return computeMetrics(source).localY;
+}
+
+/** Return cached bounding-cylinder dimensions for fast static piece hit picking. */
+export function getPieceHitMetrics(source: THREE.Object3D): PieceRestMetrics {
+  return computeMetrics(source);
 }

@@ -37,6 +37,24 @@ const PIECE_GLYPHS: Record<Side, Record<Role, string>> = {
   },
 };
 const QUALITY_LABELS = { high: "高", medium: "中", low: "低" } as const;
+const TIER_LABELS: Record<OpponentTier, string> = {
+  "lightweight-easy": "简单",
+  "lightweight-normal": "标准",
+  "lightweight-hard": "困难",
+  "fairy-master": "大师",
+};
+const OPPONENT_PHASE_COPY: Partial<Record<OpponentCoordinatorSnapshot["phase"], string>> = {
+  booting: "正在加载电脑对手",
+  searching: "电脑正在思考",
+  candidatePending: "电脑已选定落点",
+  committing: "电脑正在落子",
+  stopping: "正在取消上一次思考",
+  fallback: "正在切换到备用难度",
+  hidden: "页面已隐藏，电脑暂停思考",
+  terminal: "棋局已经结束",
+  failed: "电脑对手暂时不可用，可重新开局重试",
+  disposed: "电脑对手已经关闭",
+};
 const VOLUME_CONTROLS = [
   ["masterVolume", "主音量"],
   ["musicVolume", "音乐"],
@@ -45,7 +63,13 @@ const VOLUME_CONTROLS = [
   ["sfxVolume", "战斗音效"],
   ["uiVolume", "界面音效"],
 ] as const satisfies readonly (readonly [keyof GameSettings, string])[];
+const TOGGLE_CONTROLS = [
+  ["muted", "静音"],
+  ["reducedMotion", "减少动态效果"],
+] as const;
+
 export type VolumeSetting = (typeof VOLUME_CONTROLS)[number][0];
+type CapturedPieceLedgerEntry = Readonly<{ count: number; glyph: string; role: Role }>;
 
 function VolumeSlider({
   label,
@@ -87,52 +111,28 @@ function VolumeSlider({
     </label>
   );
 }
-const TIER_LABELS: Record<OpponentTier, string> = {
-  "lightweight-easy": "简单",
-  "lightweight-normal": "标准",
-  "lightweight-hard": "困难",
-  "fairy-master": "大师",
-};
 
-type CapturedPieceLedgerEntry = Readonly<{
-  count: number;
-  glyph: string;
-  role: Role;
-}>;
-
-export function formatCaptureDetail(captured: CapturedPiece): string {
-  const side = captured.side === "red" ? "红" : "黑";
-  return `吃${side}${PIECE_GLYPHS[captured.side][captured.role]}`;
-}
+export const formatCaptureDetail = (captured: CapturedPiece): string =>
+  `吃${captured.side === "red" ? "红" : "黑"}${PIECE_GLYPHS[captured.side][captured.role]}`;
 
 export function deriveCapturedPieceLedger(
   history: readonly MoveRecord[],
 ): Readonly<Record<Side, readonly CapturedPieceLedgerEntry[]>> {
-  const grouped: Record<Side, Map<Role, number>> = {
-    red: new Map<Role, number>(),
-    black: new Map<Role, number>(),
-  };
+  const grouped: Record<Side, Map<Role, number>> = { red: new Map(), black: new Map() };
   for (const move of history) {
     if (!move.captured) continue;
     const losses = grouped[move.captured.side];
     losses.set(move.captured.role, (losses.get(move.captured.role) ?? 0) + 1);
   }
-  return {
-    red: [...grouped.red].map(([role, count]) => ({ count, glyph: PIECE_GLYPHS.red[role], role })),
-    black: [...grouped.black].map(([role, count]) => ({
-      count,
-      glyph: PIECE_GLYPHS.black[role],
-      role,
-    })),
-  };
+  const toEntries = (side: Side) =>
+    [...grouped[side]].map(([role, count]) => ({ count, glyph: PIECE_GLYPHS[side][role], role }));
+  return { red: toEntries("red"), black: toEntries("black") };
 }
 
-export function deriveVisibleMoveHistory(
+export const deriveVisibleMoveHistory = (
   history: readonly MoveRecord[],
   expanded: boolean,
-): readonly MoveRecord[] {
-  return history.slice(expanded ? 0 : -8).reverse();
-}
+): readonly MoveRecord[] => history.slice(expanded ? 0 : -8).reverse();
 
 const CapturedPieceLedger = memo(function CapturedPieceLedger({
   history,
@@ -143,19 +143,15 @@ const CapturedPieceLedger = memo(function CapturedPieceLedger({
   const format = (entries: readonly CapturedPieceLedgerEntry[]) =>
     entries.length === 0
       ? "—"
-      : entries
-          .map((entry) => `${entry.glyph}${entry.count > 1 ? `×${entry.count}` : ""}`)
-          .join(" ");
+      : entries.map((e) => `${e.glyph}${e.count > 1 ? `×${e.count}` : ""}`).join(" ");
   return (
     <div className="game-capture-ledger" aria-label="被吃棋子">
-      <span className="red">
-        <small>红方损失</small>
-        <strong>{format(ledger.red)}</strong>
-      </span>
-      <span className="black">
-        <small>黑方损失</small>
-        <strong>{format(ledger.black)}</strong>
-      </span>
+      {(["red", "black"] as const).map((side) => (
+        <span key={side} className={side}>
+          <small>{SIDE_LABELS[side]}损失</small>
+          <strong>{format(ledger[side])}</strong>
+        </span>
+      ))}
     </div>
   );
 });
@@ -201,42 +197,9 @@ export function deriveGameHudPermissions(
 }
 
 export function describeOpponentStatus(opponent: OpponentHudState): string {
-  const { phase } = opponent.snapshot;
-  let activity: string;
-  switch (phase) {
-    case "booting":
-      activity = "正在加载电脑对手";
-      break;
-    case "searching":
-      activity = "电脑正在思考";
-      break;
-    case "candidatePending":
-      activity = "电脑已选定落点";
-      break;
-    case "committing":
-      activity = "电脑正在落子";
-      break;
-    case "stopping":
-      activity = "正在取消上一次思考";
-      break;
-    case "fallback":
-      activity = "正在切换到备用难度";
-      break;
-    case "hidden":
-      activity = "页面已隐藏，电脑暂停思考";
-      break;
-    case "terminal":
-      activity = "棋局已经结束";
-      break;
-    case "failed":
-      activity = "电脑对手暂时不可用，可重新开局重试";
-      break;
-    case "disposed":
-      activity = "电脑对手已经关闭";
-      break;
-    default:
-      activity = opponent.computerOwnsTurn ? "电脑准备思考" : "轮到你行动";
-  }
+  const activity =
+    OPPONENT_PHASE_COPY[opponent.snapshot.phase] ??
+    (opponent.computerOwnsTurn ? "电脑准备思考" : "轮到你行动");
   return opponent.config.requestedDifficulty === "master" &&
     opponent.config.effectiveTier === "lightweight-hard"
     ? `大师引擎不可用，本局已改用困难难度；${activity}`
@@ -280,6 +243,11 @@ export function GameMenu({
   const [difficulty, setDifficulty] = useState<ComputerDifficulty>(
     preparedComputerMatch?.requestedDifficulty ?? "normal",
   );
+  const modes = [
+    ["local", "本机双人"],
+    ["computer", "人机对战"],
+    ...(onlineEnabled ? ([["online", "好友直连"]] as const) : []),
+  ] as const;
 
   return (
     <div className="game-menu game-overlay-panel" role="dialog" aria-labelledby="game-menu-title">
@@ -311,32 +279,17 @@ export function GameMenu({
       ) : null}
 
       <div className="game-mode-switch" role="group" aria-label="对局模式">
-        <button
-          aria-pressed={mode === "local"}
-          disabled={loading}
-          type="button"
-          onClick={() => setMode("local")}
-        >
-          本机双人
-        </button>
-        <button
-          aria-pressed={mode === "computer"}
-          disabled={loading}
-          type="button"
-          onClick={() => setMode("computer")}
-        >
-          人机对战
-        </button>
-        {onlineEnabled ? (
+        {modes.map(([value, label]) => (
           <button
-            aria-pressed={mode === "online"}
+            key={value}
+            aria-pressed={mode === value}
             disabled={loading}
             type="button"
-            onClick={() => setMode("online")}
+            onClick={() => setMode(value)}
           >
-            好友直连
+            {label}
           </button>
-        ) : null}
+        ))}
       </div>
 
       {mode === "local" ? (
@@ -412,9 +365,7 @@ export function ConfirmDialog({
   title: string;
 }) {
   const cancelButton = useRef<HTMLButtonElement>(null);
-
   useEffect(() => cancelButton.current?.focus(), []);
-
   return (
     <div className="game-dialog-backdrop">
       <div
@@ -514,10 +465,12 @@ export function GameOverPanel({
             <button className="game-primary-action" type="button" onClick={onlineRematch.onRequest}>
               邀请再来一局
             </button>
-          ) : onlineRematch.supported ? (
-            <span className="online-rematch-note">当前连接不可用，请重新配对后继续。</span>
           ) : (
-            <span className="online-rematch-note">好友的版本不支持直接再来一局，请重新配对。</span>
+            <span className="online-rematch-note">
+              {onlineRematch.supported
+                ? "当前连接不可用，请重新配对后继续。"
+                : "好友的版本不支持直接再来一局，请重新配对。"}
+            </span>
           )
         ) : onRestart ? (
           <button className="game-primary-action" type="button" onClick={onRestart}>
@@ -571,11 +524,13 @@ export function GameHud({
   settings: GameSettings;
   warning?: string | undefined;
 }) {
-  const [historyExpanded, setHistoryExpanded] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [openPanel, setOpenPanel] = useState<"none" | "history" | "settings">("none");
+  const historyExpanded = openPanel === "history";
+  const settingsOpen = openPanel === "settings";
+  const togglePanel = (panel: "history" | "settings") =>
+    setOpenPanel((current) => (current === panel ? "none" : panel));
   const ended = game.status.kind === "ended";
   const check = game.status.kind === "playing" ? game.status.check : null;
-  const opponentStatus = opponent ? describeOpponentStatus(opponent) : null;
   const turnLabel = presentationBusy
     ? "动画播放中"
     : ended
@@ -585,16 +540,6 @@ export function GameHud({
           ? "电脑回合"
           : "你的回合"
         : "当前行动";
-  const toggleHistory = () => {
-    const expanded = !historyExpanded;
-    setHistoryExpanded(expanded);
-    if (expanded) setSettingsOpen(false);
-  };
-  const toggleSettings = () => {
-    const open = !settingsOpen;
-    setSettingsOpen(open);
-    if (open) setHistoryExpanded(false);
-  };
 
   return (
     <div className="game-hud" aria-label="对局控制台">
@@ -627,7 +572,7 @@ export function GameHud({
             <span>电脑对手</span>
             <strong>{DIFFICULTY_LABELS[opponent.config.requestedDifficulty]}</strong>
           </div>
-          <p>{opponentStatus}</p>
+          <p>{describeOpponentStatus(opponent)}</p>
           <small>
             你执{SIDE_LABELS[opponent.config.humanSide]} · 当前难度{" "}
             {TIER_LABELS[opponent.config.effectiveTier]}
@@ -651,7 +596,7 @@ export function GameHud({
             aria-expanded={historyExpanded}
             aria-label={historyExpanded ? "收起着法历史" : "展开完整着法历史"}
             type="button"
-            onClick={toggleHistory}
+            onClick={() => togglePanel("history")}
           >
             {historyExpanded ? "收起" : "展开"}
           </button>
@@ -699,7 +644,7 @@ export function GameHud({
         <button type="button" onClick={onRestart}>
           {restartLabel}
         </button>
-        <button aria-expanded={settingsOpen} type="button" onClick={toggleSettings}>
+        <button aria-expanded={settingsOpen} type="button" onClick={() => togglePanel("settings")}>
           设置
         </button>
       </nav>
@@ -733,24 +678,16 @@ export function GameHud({
               onCommit={(value) => onSettingsChange({ ...settings, [key]: value })}
             />
           ))}
-          <label className="game-toggle-row">
-            <input
-              checked={settings.muted}
-              type="checkbox"
-              onChange={(event) => onSettingsChange({ ...settings, muted: event.target.checked })}
-            />
-            <span>静音</span>
-          </label>
-          <label className="game-toggle-row">
-            <input
-              checked={settings.reducedMotion}
-              type="checkbox"
-              onChange={(event) =>
-                onSettingsChange({ ...settings, reducedMotion: event.target.checked })
-              }
-            />
-            <span>减少动态效果</span>
-          </label>
+          {TOGGLE_CONTROLS.map(([key, label]) => (
+            <label key={key} className="game-toggle-row">
+              <input
+                checked={settings[key]}
+                type="checkbox"
+                onChange={(event) => onSettingsChange({ ...settings, [key]: event.target.checked })}
+              />
+              <span>{label}</span>
+            </label>
+          ))}
           <p role="note">配乐与视觉采用秦风灵感的幻想沙盘设定，并非历史音乐或史实复原。</p>
         </section>
       ) : null}

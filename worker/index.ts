@@ -56,31 +56,22 @@ function withIsolationHeaders(response: Response): Response {
   });
 }
 
+const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
+const PLAIN_NO_STORE = { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" };
+
 function engineAssetMetadata(pathname: string): Readonly<{
   cacheControl: string;
   mimeType: string;
 }> | null {
-  if (pathname === MASTER_HOST_WORKER_PATH) {
-    return {
-      cacheControl: "public, max-age=31536000, immutable",
-      mimeType: "text/javascript; charset=utf-8",
-    };
-  }
-  if (BUNDLED_WORKER_PATH.test(pathname)) {
-    return {
-      cacheControl: "public, max-age=31536000, immutable",
-      mimeType: "text/javascript; charset=utf-8",
-    };
+  if (pathname === MASTER_HOST_WORKER_PATH || BUNDLED_WORKER_PATH.test(pathname)) {
+    return { cacheControl: IMMUTABLE_CACHE, mimeType: "text/javascript; charset=utf-8" };
   }
   if (!pathname.startsWith(ENGINE_BASE_PATH)) return null;
   const name = pathname.slice(ENGINE_BASE_PATH.length);
   const mimeType = ENGINE_MIME_TYPES[name];
   if (!mimeType || name.includes("/")) return null;
   return {
-    cacheControl:
-      name === "manifest.json"
-        ? "no-cache, must-revalidate"
-        : "public, max-age=31536000, immutable",
+    cacheControl: name === "manifest.json" ? "no-cache, must-revalidate" : IMMUTABLE_CACHE,
     mimeType,
   };
 }
@@ -88,19 +79,15 @@ function engineAssetMetadata(pathname: string): Readonly<{
 async function fetchEngineAsset(
   request: Request,
   env: Env,
-  metadata: Readonly<{
-    cacheControl: string;
-    mimeType: string;
-  }>,
+  metadata: Readonly<{ cacheControl: string; mimeType: string }>,
 ): Promise<Response> {
   const response = await env.ASSETS.fetch(request);
   if (!response.ok) return withIsolationHeaders(response);
-  const sourceMime = response.headers.get("content-type")?.toLowerCase() ?? "";
-  if (sourceMime.startsWith("text/html")) {
+  if ((response.headers.get("content-type")?.toLowerCase() ?? "").startsWith("text/html")) {
     return withIsolationHeaders(
       new Response("Engine asset unexpectedly resolved to HTML.", {
         status: 502,
-        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+        headers: PLAIN_NO_STORE,
       }),
     );
   }
@@ -116,24 +103,14 @@ async function fetchEngineAsset(
   );
 }
 
-// Image security config. SVG sources with .svg extension auto-skip the
-// optimization endpoint on the client side (served directly, no proxy).
-// To route SVGs through the optimizer (with security headers), set
-// dangerouslyAllowSVG: true in next.config.js and uncomment below:
-// const imageConfig: ImageConfig = { dangerouslyAllowSVG: true };
-
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-
     const engineMetadata = engineAssetMetadata(url.pathname);
     if (engineMetadata) return fetchEngineAsset(request, env, engineMetadata);
     if (url.pathname.startsWith(ENGINE_BASE_PATH)) {
       return withIsolationHeaders(
-        new Response("Unknown engine asset.", {
-          status: 404,
-          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
-        }),
+        new Response("Unknown engine asset.", { status: 404, headers: PLAIN_NO_STORE }),
       );
     }
 

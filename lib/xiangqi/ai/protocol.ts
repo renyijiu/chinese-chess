@@ -17,48 +17,30 @@ import {
   type ValidatedOpponentPosition,
 } from "./types";
 
+const BASE_KEYS = ["generation", "matchId", "protocolVersion", "requestId", "type"] as const;
 const REQUEST_KEYS = [
+  ...BASE_KEYS,
   "depthCeiling",
-  "generation",
-  "matchId",
   "nodeBudget",
   "positionFingerprint",
   "positionRevision",
-  "protocolVersion",
-  "requestId",
   "safetyDeadlineMs",
   "seed",
   "serializedGame",
   "sideToMove",
   "tier",
-  "type",
 ] as const;
-
 const RESULT_KEYS = [
+  ...BASE_KEYS,
   "candidate",
   "completedDepth",
-  "generation",
-  "matchId",
   "nodes",
   "positionFingerprint",
   "positionRevision",
-  "protocolVersion",
-  "requestId",
   "score",
   "sideToMove",
-  "type",
 ] as const;
-
-const STOP_KEYS = ["generation", "matchId", "protocolVersion", "requestId", "type"] as const;
-const ERROR_KEYS = [
-  "code",
-  "generation",
-  "matchId",
-  "message",
-  "protocolVersion",
-  "requestId",
-  "type",
-] as const;
+const ERROR_KEYS = [...BASE_KEYS, "code", "message"] as const;
 
 const LIGHTWEIGHT_TIERS = new Set<LightweightTier>([
   "lightweight-easy",
@@ -73,46 +55,26 @@ const ERROR_CODES = new Set<OpponentErrorCode>([
   "search-failed",
 ]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-function hasExactKeys(value: Record<string, unknown>, expected: ReadonlyArray<string>): boolean {
-  const actual = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return (
-    actual.length === sortedExpected.length &&
-    actual.every((key, index) => key === sortedExpected[index])
-  );
-}
+const hasExactKeys = (value: Record<string, unknown>, expected: ReadonlyArray<string>): boolean =>
+  Object.keys(value).length === expected.length &&
+  expected.every((key) => Object.hasOwn(value, key));
 
-function isNonemptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
+const isNonemptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
 
-function isIntegerAtLeast(value: unknown, minimum: number): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
-}
+const isIntegerAtLeast = (value: unknown, minimum: number): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
 
-function isFinitePositive(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0;
-}
+const isSide = (value: unknown): value is Side => value === "red" || value === "black";
 
-function isSide(value: unknown): value is Side {
-  return value === "red" || value === "black";
-}
+const isFingerprint = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-function isFingerprint(value: unknown): value is string {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-}
-
-function isTier(value: unknown): value is OpponentTier {
-  return typeof value === "string" && ALL_TIERS.has(value as OpponentTier);
-}
-
-export function isLightweightTier(value: unknown): value is LightweightTier {
-  return typeof value === "string" && LIGHTWEIGHT_TIERS.has(value as LightweightTier);
-}
+export const isLightweightTier = (value: unknown): value is LightweightTier =>
+  typeof value === "string" && LIGHTWEIGHT_TIERS.has(value as LightweightTier);
 
 function decodeSquare(value: unknown): Square | null {
   if (!isRecord(value) || !hasExactKeys(value, ["file", "rank"])) return null;
@@ -128,162 +90,157 @@ function decodeCandidate(value: unknown): CandidateMove | null {
   return from && to ? { from, to } : null;
 }
 
-function hasValidIdentity(value: Record<string, unknown>): boolean {
-  return (
-    isNonemptyString(value.matchId) &&
-    isIntegerAtLeast(value.generation, 0) &&
-    isNonemptyString(value.requestId)
-  );
+function decodeBase<Type extends string>(
+  value: unknown,
+  type: Type,
+  keys: ReadonlyArray<string>,
+): (Record<string, unknown> & OpponentIdentityV1 & { protocolVersion: 1; type: Type }) | null {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, keys) ||
+    value.protocolVersion !== OPPONENT_PROTOCOL_VERSION ||
+    value.type !== type ||
+    !isNonemptyString(value.matchId) ||
+    !isIntegerAtLeast(value.generation, 0) ||
+    !isNonemptyString(value.requestId)
+  ) {
+    return null;
+  }
+  return value as Record<string, unknown> & OpponentIdentityV1 & { protocolVersion: 1; type: Type };
 }
 
 export function decodeOpponentRequestV1(value: unknown): OpponentRequestV1 | null {
-  if (!isRecord(value) || !hasExactKeys(value, REQUEST_KEYS)) return null;
+  const base = decodeBase(value, "search", REQUEST_KEYS);
   if (
-    value.protocolVersion !== OPPONENT_PROTOCOL_VERSION ||
-    value.type !== "search" ||
-    !hasValidIdentity(value) ||
-    !isIntegerAtLeast(value.positionRevision, 0) ||
-    !isNonemptyString(value.serializedGame) ||
-    !isFingerprint(value.positionFingerprint) ||
-    !isSide(value.sideToMove) ||
-    !isTier(value.tier) ||
-    !isNonemptyString(value.seed) ||
-    !isIntegerAtLeast(value.nodeBudget, 1) ||
-    !isIntegerAtLeast(value.depthCeiling, 1) ||
-    !isFinitePositive(value.safetyDeadlineMs)
-  )
+    !base ||
+    !isIntegerAtLeast(base.positionRevision, 0) ||
+    !isNonemptyString(base.serializedGame) ||
+    !isFingerprint(base.positionFingerprint) ||
+    !isSide(base.sideToMove) ||
+    typeof base.tier !== "string" ||
+    !ALL_TIERS.has(base.tier as OpponentTier) ||
+    !isNonemptyString(base.seed) ||
+    !isIntegerAtLeast(base.nodeBudget, 1) ||
+    !isIntegerAtLeast(base.depthCeiling, 1) ||
+    typeof base.safetyDeadlineMs !== "number" ||
+    !Number.isFinite(base.safetyDeadlineMs) ||
+    base.safetyDeadlineMs <= 0
+  ) {
     return null;
+  }
   return {
     protocolVersion: OPPONENT_PROTOCOL_VERSION,
     type: "search",
-    matchId: value.matchId as string,
-    generation: value.generation as number,
-    requestId: value.requestId as string,
-    positionRevision: value.positionRevision,
-    serializedGame: value.serializedGame,
-    positionFingerprint: value.positionFingerprint,
-    sideToMove: value.sideToMove,
-    tier: value.tier,
-    seed: value.seed,
-    nodeBudget: value.nodeBudget,
-    depthCeiling: value.depthCeiling,
-    safetyDeadlineMs: value.safetyDeadlineMs,
+    matchId: base.matchId,
+    generation: base.generation,
+    requestId: base.requestId,
+    positionRevision: base.positionRevision,
+    serializedGame: base.serializedGame,
+    positionFingerprint: base.positionFingerprint,
+    sideToMove: base.sideToMove,
+    tier: base.tier as OpponentTier,
+    seed: base.seed,
+    nodeBudget: base.nodeBudget,
+    depthCeiling: base.depthCeiling,
+    safetyDeadlineMs: base.safetyDeadlineMs,
   };
 }
 
 export function decodeOpponentResultV1(value: unknown): OpponentResultV1 | null {
-  if (!isRecord(value) || !hasExactKeys(value, RESULT_KEYS)) return null;
-  const candidate = decodeCandidate(value.candidate);
+  const base = decodeBase(value, "result", RESULT_KEYS);
+  const candidate = base ? decodeCandidate(base.candidate) : null;
   if (
-    value.protocolVersion !== OPPONENT_PROTOCOL_VERSION ||
-    value.type !== "result" ||
-    !hasValidIdentity(value) ||
-    !isIntegerAtLeast(value.positionRevision, 0) ||
-    !isFingerprint(value.positionFingerprint) ||
-    !isSide(value.sideToMove) ||
+    !base ||
     !candidate ||
-    !isIntegerAtLeast(value.completedDepth, 0) ||
-    !isIntegerAtLeast(value.nodes, 0) ||
-    typeof value.score !== "number" ||
-    !Number.isFinite(value.score)
-  )
+    !isIntegerAtLeast(base.positionRevision, 0) ||
+    !isFingerprint(base.positionFingerprint) ||
+    !isSide(base.sideToMove) ||
+    !isIntegerAtLeast(base.completedDepth, 0) ||
+    !isIntegerAtLeast(base.nodes, 0) ||
+    typeof base.score !== "number" ||
+    !Number.isFinite(base.score)
+  ) {
     return null;
+  }
   return {
     protocolVersion: OPPONENT_PROTOCOL_VERSION,
     type: "result",
-    matchId: value.matchId as string,
-    generation: value.generation as number,
-    requestId: value.requestId as string,
-    positionRevision: value.positionRevision,
-    positionFingerprint: value.positionFingerprint,
-    sideToMove: value.sideToMove,
+    matchId: base.matchId,
+    generation: base.generation,
+    requestId: base.requestId,
+    positionRevision: base.positionRevision,
+    positionFingerprint: base.positionFingerprint,
+    sideToMove: base.sideToMove,
     candidate,
-    completedDepth: value.completedDepth,
-    nodes: value.nodes,
-    score: value.score,
+    completedDepth: base.completedDepth,
+    nodes: base.nodes,
+    score: base.score,
   };
 }
 
 export function decodeOpponentStopV1(value: unknown): OpponentStopV1 | null {
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(value, STOP_KEYS) ||
-    value.protocolVersion !== OPPONENT_PROTOCOL_VERSION ||
-    value.type !== "stop" ||
-    !hasValidIdentity(value)
-  )
-    return null;
-  return {
-    protocolVersion: OPPONENT_PROTOCOL_VERSION,
-    type: "stop",
-    matchId: value.matchId as string,
-    generation: value.generation as number,
-    requestId: value.requestId as string,
-  };
+  const base = decodeBase(value, "stop", BASE_KEYS);
+  return base
+    ? {
+        protocolVersion: OPPONENT_PROTOCOL_VERSION,
+        type: "stop",
+        matchId: base.matchId,
+        generation: base.generation,
+        requestId: base.requestId,
+      }
+    : null;
 }
 
 export function decodeOpponentStoppedV1(value: unknown): OpponentStoppedV1 | null {
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(value, STOP_KEYS) ||
-    value.protocolVersion !== OPPONENT_PROTOCOL_VERSION ||
-    value.type !== "stopped" ||
-    !hasValidIdentity(value)
-  )
-    return null;
-  return {
-    protocolVersion: OPPONENT_PROTOCOL_VERSION,
-    type: "stopped",
-    matchId: value.matchId as string,
-    generation: value.generation as number,
-    requestId: value.requestId as string,
-  };
+  const base = decodeBase(value, "stopped", BASE_KEYS);
+  return base
+    ? {
+        protocolVersion: OPPONENT_PROTOCOL_VERSION,
+        type: "stopped",
+        matchId: base.matchId,
+        generation: base.generation,
+        requestId: base.requestId,
+      }
+    : null;
 }
 
 export function decodeOpponentErrorV1(value: unknown): OpponentErrorV1 | null {
+  const base = decodeBase(value, "error", ERROR_KEYS);
   if (
-    !isRecord(value) ||
-    !hasExactKeys(value, ERROR_KEYS) ||
-    value.protocolVersion !== OPPONENT_PROTOCOL_VERSION ||
-    value.type !== "error" ||
-    !hasValidIdentity(value) ||
-    typeof value.code !== "string" ||
-    !ERROR_CODES.has(value.code as OpponentErrorCode) ||
-    !isNonemptyString(value.message)
-  )
+    !base ||
+    typeof base.code !== "string" ||
+    !ERROR_CODES.has(base.code as OpponentErrorCode) ||
+    !isNonemptyString(base.message)
+  ) {
     return null;
+  }
   return {
     protocolVersion: OPPONENT_PROTOCOL_VERSION,
     type: "error",
-    matchId: value.matchId as string,
-    generation: value.generation as number,
-    requestId: value.requestId as string,
-    code: value.code as OpponentErrorCode,
-    message: value.message,
+    matchId: base.matchId,
+    generation: base.generation,
+    requestId: base.requestId,
+    code: base.code as OpponentErrorCode,
+    message: base.message,
   };
 }
 
-export function createOpponentErrorV1(
+export const createOpponentErrorV1 = (
   identity: OpponentIdentityV1,
   code: OpponentErrorCode,
   message: string,
-): OpponentErrorV1 {
-  return {
-    protocolVersion: OPPONENT_PROTOCOL_VERSION,
-    type: "error",
-    matchId: identity.matchId,
-    generation: identity.generation,
-    requestId: identity.requestId,
-    code,
-    message,
-  };
-}
+): OpponentErrorV1 => ({
+  protocolVersion: OPPONENT_PROTOCOL_VERSION,
+  type: "error",
+  matchId: identity.matchId,
+  generation: identity.generation,
+  requestId: identity.requestId,
+  code,
+  message,
+});
 
-export function decodeOpponentOutputV1(value: unknown): OpponentOutputV1 | null {
-  return (
-    decodeOpponentResultV1(value) ?? decodeOpponentStoppedV1(value) ?? decodeOpponentErrorV1(value)
-  );
-}
+export const decodeOpponentOutputV1 = (value: unknown): OpponentOutputV1 | null =>
+  decodeOpponentResultV1(value) ?? decodeOpponentStoppedV1(value) ?? decodeOpponentErrorV1(value);
 
 export type PositionDigest = (canonicalSerializedGame: string) => string | Promise<string>;
 
@@ -303,8 +260,7 @@ export async function validateOpponentRequestPosition(
   digest: PositionDigest,
   replayValidator?: GameReplayValidator,
 ): Promise<PositionValidationResult> {
-  const actualFingerprint = await digest(request.serializedGame);
-  if (actualFingerprint !== request.positionFingerprint) {
+  if ((await digest(request.serializedGame)) !== request.positionFingerprint) {
     return { ok: false, code: "fingerprint-mismatch" };
   }
   let game;
@@ -315,9 +271,7 @@ export async function validateOpponentRequestPosition(
   } catch {
     return { ok: false, code: "invalid-serialization" };
   }
-  if (serializeGame(game) !== request.serializedGame) {
-    return { ok: false, code: "non-canonical" };
-  }
+  if (serializeGame(game) !== request.serializedGame) return { ok: false, code: "non-canonical" };
   if (game.revision !== request.positionRevision || game.sideToMove !== request.sideToMove) {
     return { ok: false, code: "identity-mismatch" };
   }

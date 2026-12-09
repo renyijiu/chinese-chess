@@ -15,11 +15,14 @@ import type { PieceLod } from "../runtime/quality";
 import { usePieceAsset } from "./asset-loader";
 import { factionGeometry } from "./faction-geometry";
 import { FACTION_MARKER_STYLES } from "./faction-marker";
-import { preparePieceBounds } from "./piece-bounds";
+import { getPieceHitMetrics } from "./piece-bounds";
 import { pieceAssetUrl } from "./piece-catalog";
 import { QIN_DIORAMA_THEME } from "../scene/scene-theme";
 
 const cloneRiggedScene = cloneSkeleton as <T extends THREE.Object3D>(source: T) => T;
+const NOOP_RAYCAST = () => undefined;
+const HIT_CYLINDER_GEOMETRY = new THREE.CylinderGeometry(1, 1, 1, 12, 1);
+const HIT_PROXY_MATERIAL = new THREE.MeshBasicMaterial({ visible: false });
 
 function isMesh(object: THREE.Object3D): object is THREE.Mesh {
   return "isMesh" in object && (object as THREE.Mesh).isMesh;
@@ -83,12 +86,15 @@ function RiggedRoleModel({
   const url = pieceAssetUrl(piece.role, lod);
   const { animations: clips, scene } = usePieceAsset(url);
   const prepared = useMemo(() => {
-    const localY = preparePieceBounds(scene);
+    const metrics = getPieceHitMetrics(scene);
     const model = cloneRiggedScene(scene);
     const mixer = new THREE.AnimationMixer(model);
     const materials: THREE.Material[] = [];
     model.traverse((child) => {
       if (!isMesh(child)) return;
+      // Delegate pointer raycasting to the 24-triangle static cylinder proxy below
+      // so clicks skip CPU bone skinning across thousands of character triangles.
+      child.raycast = NOOP_RAYCAST;
       child.geometry = factionGeometry(child.geometry, piece.side);
       const source = Array.isArray(child.material) ? child.material : [child.material];
       const clones = source.map((material) => {
@@ -114,7 +120,7 @@ function RiggedRoleModel({
       child.castShadow = false;
       child.receiveShadow = true;
     });
-    return { localY, materials, mixer, model };
+    return { metrics, materials, mixer, model };
   }, [piece.side, scene]);
 
   useEffect(
@@ -169,7 +175,18 @@ function RiggedRoleModel({
     prepared,
   ]);
 
-  return <primitive object={prepared.model} position={[0, prepared.localY, 0]} />;
+  return (
+    <>
+      <mesh
+        geometry={HIT_CYLINDER_GEOMETRY}
+        material={HIT_PROXY_MATERIAL}
+        name="piece-hit-proxy"
+        position={[0, prepared.metrics.hitHeight * 0.5, 0]}
+        scale={[prepared.metrics.hitRadius, prepared.metrics.hitHeight, prepared.metrics.hitRadius]}
+      />
+      <primitive object={prepared.model} position={[0, prepared.metrics.localY, 0]} />
+    </>
+  );
 }
 
 export const PieceActor = memo(function PieceActor({

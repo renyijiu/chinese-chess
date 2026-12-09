@@ -1,6 +1,8 @@
 import {
   getLegalMoves,
   getPieceAt,
+  isSquare,
+  sha256Hex,
   type GameState,
   type Piece,
   type Square,
@@ -92,42 +94,20 @@ export function assessMasterCapabilities(
 }
 
 export function squareToUci(square: Square): string {
-  if (
-    !Number.isInteger(square.file) ||
-    square.file < 0 ||
-    square.file > 8 ||
-    !Number.isInteger(square.rank) ||
-    square.rank < 0 ||
-    square.rank > 9
-  )
-    throw new Error("Xiangqi square is outside the 9 by 10 board.");
+  if (!isSquare(square)) throw new Error("Xiangqi square is outside the 9 by 10 board.");
   return `${String.fromCharCode(97 + square.file)}${square.rank + 1}`;
 }
 
 export function squareFromUci(value: string): Square {
   const match = /^([a-i])(10|[1-9])$/.exec(value);
-  if (!match) throw new Error(`Invalid Xiangqi UCI square: ${value}.`);
-  const file = match[1];
-  const rank = match[2];
-  if (!file || !rank) throw new Error(`Invalid Xiangqi UCI square: ${value}.`);
-  return Object.freeze({
-    file: file.charCodeAt(0) - 97,
-    rank: Number(rank) - 1,
-  });
+  if (!match?.[1] || !match[2]) throw new Error(`Invalid Xiangqi UCI square: ${value}.`);
+  return Object.freeze({ file: match[1].charCodeAt(0) - 97, rank: Number(match[2]) - 1 });
 }
 
 function moveFromUci(value: string): Readonly<{ from: Square; to: Square }> {
   const match = /^([a-i](?:10|[1-9]))([a-i](?:10|[1-9]))$/.exec(value);
-  if (!match) throw new Error(`Invalid Xiangqi UCI move: ${value}.`);
-  const from = match[1];
-  const to = match[2];
-  if (!from || !to) throw new Error(`Invalid Xiangqi UCI move: ${value}.`);
-  return Object.freeze({ from: squareFromUci(from), to: squareFromUci(to) });
-}
-
-function fenPiece(piece: Piece): string {
-  const letter = ROLE_TO_FEN[piece.role];
-  return piece.side === "red" ? letter.toUpperCase() : letter;
+  if (!match?.[1] || !match[2]) throw new Error(`Invalid Xiangqi UCI move: ${value}.`);
+  return Object.freeze({ from: squareFromUci(match[1]), to: squareFromUci(match[2]) });
 }
 
 export function gameToXiangqiFen(game: GameState): string {
@@ -145,13 +125,13 @@ export function gameToXiangqiFen(game: GameState): string {
         fenRank += String(empty);
         empty = 0;
       }
-      fenRank += fenPiece(piece);
+      const letter = ROLE_TO_FEN[piece.role];
+      fenRank += piece.side === "red" ? letter.toUpperCase() : letter;
     }
     if (empty > 0) fenRank += String(empty);
     ranks.push(fenRank);
   }
-  const side = game.sideToMove === "red" ? "w" : "b";
-  return `${ranks.join("/")} ${side} - - ${game.noCapturePlies} ${Math.floor(game.revision / 2) + 1}`;
+  return `${ranks.join("/")} ${game.sideToMove === "red" ? "w" : "b"} - - ${game.noCapturePlies} ${Math.floor(game.revision / 2) + 1}`;
 }
 
 export interface MasterHostWorkerLike {
@@ -178,18 +158,12 @@ export type MasterEngineAdapterOptions = Readonly<{
   workerFactory?: MasterHostWorkerFactory;
 }>;
 
-type LineWaiter = {
-  predicate: (line: string) => boolean;
+type Waiter = {
+  predicate?: (line: string) => boolean;
   resolve: () => void;
   reject: (error: Error) => void;
   timer: unknown;
   quietTimer: unknown;
-};
-
-type BootWaiter = {
-  resolve: () => void;
-  reject: (error: Error) => void;
-  timer: unknown;
 };
 
 type ActiveSearch = {
@@ -209,48 +183,35 @@ const browserTimers: MasterEngineTimers = {
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-function createMasterHostWorker(): MasterHostWorkerLike {
-  return new Worker(MASTER_HOST_WORKER_URL, {
-    name: "xiangqi-master-engine",
-    type: "classic",
-  });
-}
+const createMasterHostWorker = (): MasterHostWorkerLike =>
+  new Worker(MASTER_HOST_WORKER_URL, { name: "xiangqi-master-engine", type: "classic" });
 
-function sameIdentity(left: OpponentIdentityV1, right: OpponentIdentityV1): boolean {
-  return (
-    left.matchId === right.matchId &&
-    left.generation === right.generation &&
-    left.requestId === right.requestId
-  );
-}
+const sameIdentity = (left: OpponentIdentityV1, right: OpponentIdentityV1): boolean =>
+  left.matchId === right.matchId &&
+  left.generation === right.generation &&
+  left.requestId === right.requestId;
 
-function failure(
+const failure = (
   code: "unavailable" | "invalid-request" | "cancelled" | "timeout" | "failed",
   message: string,
-): OpponentProviderOutcome {
-  return Object.freeze({ ok: false, failure: Object.freeze({ code, recoverable: true, message }) });
-}
+): OpponentProviderOutcome =>
+  Object.freeze({ ok: false, failure: Object.freeze({ code, recoverable: true, message }) });
 
-async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
+const stoppedOutcome = (mode: "cancelled" | "timeout"): OpponentProviderOutcome =>
+  mode === "timeout"
+    ? failure("timeout", "The Master search timed out.")
+    : failure("cancelled", "The Master search was stopped.");
 
 function parseInfo(line: string): Readonly<{ depth?: number; nodes?: number; score?: number }> {
   if (!line.startsWith("info ")) return Object.freeze({});
-  const depth = /(?:^|\s)depth (\d+)(?:\s|$)/.exec(line);
-  const nodes = /(?:^|\s)nodes (\d+)(?:\s|$)/.exec(line);
-  const cp = /(?:^|\s)score cp (-?\d+)(?:\s|$)/.exec(line);
-  const mate = /(?:^|\s)score mate (-?\d+)(?:\s|$)/.exec(line);
+  const depth = /(?:^|\s)depth (\d+)(?:\s|$)/.exec(line)?.[1];
+  const nodes = /(?:^|\s)nodes (\d+)(?:\s|$)/.exec(line)?.[1];
+  const cp = /(?:^|\s)score cp (-?\d+)(?:\s|$)/.exec(line)?.[1];
+  const mate = /(?:^|\s)score mate (-?\d+)(?:\s|$)/.exec(line)?.[1];
   return Object.freeze({
-    ...(depth?.[1] ? { depth: Number(depth[1]) } : {}),
-    ...(nodes?.[1] ? { nodes: Number(nodes[1]) } : {}),
-    ...(cp?.[1]
-      ? { score: Number(cp[1]) }
-      : mate?.[1]
-        ? { score: Math.sign(Number(mate[1])) * 100_000 }
-        : {}),
+    ...(depth ? { depth: Number(depth) } : {}),
+    ...(nodes ? { nodes: Number(nodes) } : {}),
+    ...(cp ? { score: Number(cp) } : mate ? { score: Math.sign(Number(mate)) * 100_000 } : {}),
   });
 }
 
@@ -268,10 +229,12 @@ function parseHostMessage(
   if (message.type === "boot-error" && typeof message.message === "string") {
     return { type: "boot-error", message: message.message };
   }
-  if (message.type === "line" && typeof message.line === "string")
+  if (message.type === "line" && typeof message.line === "string") {
     return { type: "line", line: message.line };
-  if (message.type === "exit" && typeof message.code === "number")
+  }
+  if (message.type === "exit" && typeof message.code === "number") {
     return { type: "exit", code: message.code };
+  }
   return null;
 }
 
@@ -286,8 +249,8 @@ export class MasterEngineAdapter implements OpponentProvider {
   #initialization: Promise<void> | null = null;
   #initialized = false;
   #disposed = false;
-  #bootWaiter: BootWaiter | null = null;
-  #lineWaiter: LineWaiter | null = null;
+  #bootWaiter: Waiter | null = null;
+  #lineWaiter: Waiter | null = null;
   #activeSearch: ActiveSearch | null = null;
   #startingRequest: OpponentRequestV1 | null = null;
   #requestSettled: Promise<void> = Promise.resolve();
@@ -307,8 +270,7 @@ export class MasterEngineAdapter implements OpponentProvider {
   initialize(): Promise<void> {
     if (this.#disposed) return Promise.reject(new Error("Master engine adapter is disposed."));
     if (this.#initialized) return Promise.resolve();
-    if (this.#initialization) return this.#initialization;
-    this.#initialization = this.boot()
+    this.#initialization ??= this.boot()
       .catch((error) => {
         this.destroyWorker();
         throw error;
@@ -324,8 +286,9 @@ export class MasterEngineAdapter implements OpponentProvider {
     if (this.#activeSearch || this.#startingRequest) {
       return failure("invalid-request", "Only one Master search may run at a time.");
     }
-    if (request.tier !== "fairy-master")
+    if (request.tier !== "fairy-master") {
       return failure("invalid-request", "Master received a non-Master request.");
+    }
 
     this.#startingRequest = request;
     let settleRequest!: () => void;
@@ -335,26 +298,21 @@ export class MasterEngineAdapter implements OpponentProvider {
     try {
       const validated = await validateOpponentRequestPosition(
         request,
-        sha256,
+        sha256Hex,
         this.#replayValidator,
       );
-      if (this.#disposed) return failure("cancelled", "The Master engine adapter was disposed.");
-      if (this.#cancelledStartingRequest && sameIdentity(this.#cancelledStartingRequest, request)) {
-        return failure("cancelled", "The Master search was stopped before it began.");
-      }
+      const cancelledBeforeBoot = this.cancelledOutcome(request);
+      if (cancelledBeforeBoot) return cancelledBeforeBoot;
       if (!validated.ok || validated.game.status.kind !== "playing") {
         return failure(
           "invalid-request",
           "Master request identity does not match its canonical position.",
         );
       }
-      const game = validated.game;
 
       await this.initialize();
-      if (this.#disposed) return failure("cancelled", "The Master engine adapter was disposed.");
-      if (this.#cancelledStartingRequest && sameIdentity(this.#cancelledStartingRequest, request)) {
-        return failure("cancelled", "The Master search was stopped before it began.");
-      }
+      const cancelledAfterBoot = this.cancelledOutcome(request);
+      if (cancelledAfterBoot) return cancelledAfterBoot;
       if (this.#currentMatchId !== request.matchId) {
         this.command("ucinewgame");
         await this.commandAndWait(
@@ -364,10 +322,10 @@ export class MasterEngineAdapter implements OpponentProvider {
         );
         this.#currentMatchId = request.matchId;
       }
-      if (this.#cancelledStartingRequest && sameIdentity(this.#cancelledStartingRequest, request)) {
-        return failure("cancelled", "The Master search was stopped before it began.");
-      }
-      const fen = gameToXiangqiFen(game);
+      const cancelledBeforeGo = this.cancelledOutcome(request);
+      if (cancelledBeforeGo) return cancelledBeforeGo;
+
+      const fen = gameToXiangqiFen(validated.game);
       return await new Promise<OpponentProviderOutcome>((resolve) => {
         const deadlineTimer = this.#timers.setTimeout(
           () => this.beginStop("timeout"),
@@ -375,7 +333,7 @@ export class MasterEngineAdapter implements OpponentProvider {
         );
         this.#activeSearch = {
           request,
-          game,
+          game: validated.game,
           resolve,
           mode: "searching",
           depth: 0,
@@ -401,8 +359,7 @@ export class MasterEngineAdapter implements OpponentProvider {
 
   stop(identity: OpponentIdentityV1): Promise<void> {
     if (this.#disposed) return Promise.resolve();
-    const active = this.#activeSearch;
-    if (active && sameIdentity(active.request, identity)) {
+    if (this.#activeSearch && sameIdentity(this.#activeSearch.request, identity)) {
       this.beginStop("cancelled");
       return this.#requestSettled;
     }
@@ -427,6 +384,14 @@ export class MasterEngineAdapter implements OpponentProvider {
     }
   }
 
+  private cancelledOutcome(request: OpponentRequestV1): OpponentProviderOutcome | null {
+    if (this.#disposed) return failure("cancelled", "The Master engine adapter was disposed.");
+    if (this.#cancelledStartingRequest && sameIdentity(this.#cancelledStartingRequest, request)) {
+      return failure("cancelled", "The Master search was stopped before it began.");
+    }
+    return null;
+  }
+
   private async boot(): Promise<void> {
     const assets = await this.#assetLoader();
     if (this.#disposed) throw new Error("Master engine adapter is disposed.");
@@ -434,17 +399,13 @@ export class MasterEngineAdapter implements OpponentProvider {
     this.#worker = worker;
     worker.addEventListener("message", this.handleMessage);
     worker.addEventListener("error", this.handleError);
-    const booted = this.waitForBoot();
+    const booted = this.createWaiter("boot", "Master Worker boot");
     const glue = assets.files["stockfish.js"];
     const wasm = assets.files["stockfish.wasm"];
     const pthread = assets.files["stockfish.worker.js"];
     const network = assets.files["xiangqi-c07e94a5c7cb.nnue"];
     worker.postMessage(
-      {
-        type: "boot",
-        networkPath: NETWORK_PATH,
-        assets: { glue, wasm, pthread, network },
-      },
+      { type: "boot", networkPath: NETWORK_PATH, assets: { glue, wasm, pthread, network } },
       [glue, wasm, pthread, network],
     );
     await booted;
@@ -471,32 +432,39 @@ export class MasterEngineAdapter implements OpponentProvider {
     predicate: (line: string) => boolean,
     label: string,
   ): Promise<void> {
-    const pending = this.waitForLine(predicate, label);
+    const pending = this.createWaiter("line", label, predicate);
     this.command(command);
     return pending;
   }
 
-  private waitForBoot(): Promise<void> {
-    if (this.#bootWaiter) return Promise.reject(new Error("Master boot waiter is already active."));
+  private createWaiter(
+    slot: "boot" | "line",
+    label: string,
+    predicate?: (line: string) => boolean,
+  ): Promise<void> {
+    const current = slot === "boot" ? this.#bootWaiter : this.#lineWaiter;
+    if (current) {
+      return Promise.reject(
+        new Error(`Master ${slot === "boot" ? "boot" : "UCI"} waiter is already active.`),
+      );
+    }
     return new Promise((resolve, reject) => {
       const timer = this.#timers.setTimeout(() => {
-        if (this.#bootWaiter?.timer !== timer) return;
-        this.#bootWaiter = null;
-        reject(new Error("Timed out waiting for Master Worker boot."));
-      }, this.#handshakeTimeoutMs);
-      this.#bootWaiter = { resolve, reject, timer };
-    });
-  }
-
-  private waitForLine(predicate: (line: string) => boolean, label: string): Promise<void> {
-    if (this.#lineWaiter) return Promise.reject(new Error("Master UCI waiter is already active."));
-    return new Promise((resolve, reject) => {
-      const timer = this.#timers.setTimeout(() => {
-        if (this.#lineWaiter?.timer !== timer) return;
-        this.#lineWaiter = null;
+        const active = slot === "boot" ? this.#bootWaiter : this.#lineWaiter;
+        if (active?.timer !== timer) return;
+        if (slot === "boot") this.#bootWaiter = null;
+        else this.#lineWaiter = null;
         reject(new Error(`Timed out waiting for ${label}.`));
       }, this.#handshakeTimeoutMs);
-      this.#lineWaiter = { predicate, resolve, reject, timer, quietTimer: null };
+      const waiter: Waiter = {
+        resolve,
+        reject,
+        timer,
+        quietTimer: null,
+        ...(predicate ? { predicate } : {}),
+      };
+      if (slot === "boot") this.#bootWaiter = waiter;
+      else this.#lineWaiter = waiter;
     });
   }
 
@@ -520,10 +488,7 @@ export class MasterEngineAdapter implements OpponentProvider {
   private forceTerminateSearch(): void {
     const active = this.#activeSearch;
     if (!active) return;
-    const outcome =
-      active.mode === "timeout"
-        ? failure("timeout", "The Master search timed out.")
-        : failure("cancelled", "The Master search was stopped.");
+    const outcome = stoppedOutcome(active.mode === "timeout" ? "timeout" : "cancelled");
     this.destroyWorker();
     this.settleSearch(outcome);
   }
@@ -556,10 +521,7 @@ export class MasterEngineAdapter implements OpponentProvider {
     }
     if (line.startsWith("option name EvalFile ")) this.#advertisesEvalFile = true;
     const waiter = this.#lineWaiter;
-    if (waiter && waiter.predicate(line)) {
-      // UCI has no request IDs. Waiting for one quiet task before advancing
-      // drains duplicate tokens from this state instead of letting a trailing
-      // readyok satisfy the next isready transition.
+    if (waiter?.predicate?.(line)) {
       if (waiter.quietTimer !== null) this.#timers.clearTimeout(waiter.quietTimer);
       waiter.quietTimer = this.#timers.setTimeout(() => {
         if (this.#lineWaiter !== waiter) return;
@@ -576,16 +538,10 @@ export class MasterEngineAdapter implements OpponentProvider {
     if (info.depth !== undefined) active.depth = info.depth;
     if (info.nodes !== undefined) active.nodes = info.nodes;
     if (info.score !== undefined) active.score = info.score;
-    const bestmove = /^bestmove (\S+)(?:\s|$)/.exec(line);
-    if (!bestmove) return;
-    const bestmoveUci = bestmove[1];
+    const bestmoveUci = /^bestmove (\S+)(?:\s|$)/.exec(line)?.[1];
     if (!bestmoveUci) return;
     if (active.mode !== "searching") {
-      this.settleSearch(
-        active.mode === "timeout"
-          ? failure("timeout", "The Master search timed out.")
-          : failure("cancelled", "The Master search was stopped."),
-      );
+      this.settleSearch(stoppedOutcome(active.mode));
       return;
     }
     try {
@@ -639,19 +595,14 @@ export class MasterEngineAdapter implements OpponentProvider {
   }
 
   private rejectWaiters(error: Error): void {
-    const boot = this.#bootWaiter;
+    for (const waiter of [this.#bootWaiter, this.#lineWaiter]) {
+      if (!waiter) continue;
+      this.#timers.clearTimeout(waiter.timer);
+      if (waiter.quietTimer !== null) this.#timers.clearTimeout(waiter.quietTimer);
+      waiter.reject(error);
+    }
     this.#bootWaiter = null;
-    if (boot) {
-      this.#timers.clearTimeout(boot.timer);
-      boot.reject(error);
-    }
-    const line = this.#lineWaiter;
     this.#lineWaiter = null;
-    if (line) {
-      this.#timers.clearTimeout(line.timer);
-      if (line.quietTimer !== null) this.#timers.clearTimeout(line.quietTimer);
-      line.reject(error);
-    }
   }
 
   private destroyWorker(): void {

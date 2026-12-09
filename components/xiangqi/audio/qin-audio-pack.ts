@@ -19,7 +19,15 @@ export const AUTHORED_ASSET_BY_TRANSIENT = Object.freeze({
   "system.draw": "system.draw",
 } satisfies Readonly<Record<AudioTransientCueId, QinAudioAssetId>>);
 
-const EXPECTED_ASSETS = Object.freeze({
+const TRANSIENT_META = {
+  bus: "sfx",
+  codec: "pcm_s16le",
+  group: "deferred",
+  kind: "transient",
+  mimeType: "audio/wav",
+} as const;
+
+const EXPECTED_ASSETS: Readonly<Record<QinAudioAssetId, Partial<QinAudioAssetV1>>> = Object.freeze({
   "music.qin-procession": {
     bus: "music",
     codec: "mp3",
@@ -28,57 +36,24 @@ const EXPECTED_ASSETS = Object.freeze({
     mimeType: "audio/mpeg",
     synthFallbackId: "music.fortress",
   },
-  "accent.capture-clay": {
-    bus: "sfx",
-    codec: "pcm_s16le",
-    group: "deferred",
-    kind: "transient",
-    mimeType: "audio/wav",
-    synthFallbackId: "system.capture",
-  },
-  "system.check": {
-    bus: "sfx",
-    codec: "pcm_s16le",
-    group: "deferred",
-    kind: "transient",
-    mimeType: "audio/wav",
-    synthFallbackId: "system.check",
-  },
-  "system.victory": {
-    bus: "sfx",
-    codec: "pcm_s16le",
-    group: "deferred",
-    kind: "transient",
-    mimeType: "audio/wav",
-    synthFallbackId: "system.victory",
-  },
-  "system.defeat": {
-    bus: "sfx",
-    codec: "pcm_s16le",
-    group: "deferred",
-    kind: "transient",
-    mimeType: "audio/wav",
-    synthFallbackId: "system.defeat",
-  },
-  "system.draw": {
-    bus: "sfx",
-    codec: "pcm_s16le",
-    group: "deferred",
-    kind: "transient",
-    mimeType: "audio/wav",
-    synthFallbackId: "system.draw",
-  },
-} as const satisfies Readonly<Record<QinAudioAssetId, Partial<QinAudioAssetV1>>>);
+  "accent.capture-clay": { ...TRANSIENT_META, synthFallbackId: "system.capture" },
+  "system.check": { ...TRANSIENT_META, synthFallbackId: "system.check" },
+  "system.victory": { ...TRANSIENT_META, synthFallbackId: "system.victory" },
+  "system.defeat": { ...TRANSIENT_META, synthFallbackId: "system.defeat" },
+  "system.draw": { ...TRANSIENT_META, synthFallbackId: "system.draw" },
+});
 
 function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Audio pack manifest must be an object");
+  }
   return value as Record<string, unknown>;
 }
 
 function positiveFinite(value: unknown, label: string) {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     throw new Error(`${label} must be positive`);
+  }
   return value;
 }
 
@@ -112,18 +87,21 @@ function validateAsset(
   positiveInteger(asset.channels, `${expectedId} channels`);
   positiveInteger(asset.sampleRate, `${expectedId} sample rate`);
   positiveInteger(asset.sampleFrames, `${expectedId} sample frames`);
-  if (typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256))
+  if (typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256)) {
     throw new Error(`${expectedId} has invalid SHA-256`);
-  if (typeof asset.sourceRecordId !== "string" || !asset.sourceRecordId)
+  }
+  if (typeof asset.sourceRecordId !== "string" || !asset.sourceRecordId) {
     throw new Error(`${expectedId} has no source record`);
+  }
 
   if (expected.kind === "background") {
     if (asset.loop === undefined) throw new Error(`${expectedId} has no loop range`);
     const loop = record(asset.loop);
     const startSeconds = positiveFinite(loop.startSeconds, `${expectedId} loop start`);
     const endSeconds = positiveFinite(loop.endSeconds, `${expectedId} loop end`);
-    if (startSeconds >= endSeconds || endSeconds > (asset.durationSeconds as number))
+    if (startSeconds >= endSeconds || endSeconds > (asset.durationSeconds as number)) {
       throw new Error(`${expectedId} has invalid loop range`);
+    }
   } else if (asset.loop !== undefined) {
     throw new Error(`${expectedId} transient cannot define a loop`);
   }
@@ -136,7 +114,7 @@ export function validateQinAudioPackManifest(value: unknown): QinAudioPackManife
   if (manifest.version !== QIN_AUDIO_PACK_VERSION)
     throw new Error("Unsupported audio pack version");
   if (manifest.packId !== QIN_AUDIO_PACK_ID) throw new Error("Unexpected audio pack id");
-  const loadOrder = manifest.loadOrder;
+  const { loadOrder, assets: manifestAssets } = manifest;
   if (!Array.isArray(loadOrder) || loadOrder.length !== QIN_AUDIO_ASSET_IDS.length) {
     throw new Error("Audio pack load order is incomplete");
   }
@@ -144,25 +122,23 @@ export function validateQinAudioPackManifest(value: unknown): QinAudioPackManife
     if (loadOrder[order] !== id)
       throw new Error(`Audio pack load order must place ${id} at ${order}`);
   });
-  const manifestAssets = manifest.assets;
   if (!Array.isArray(manifestAssets) || manifestAssets.length !== QIN_AUDIO_ASSET_IDS.length) {
     throw new Error("Audio pack assets are incomplete");
   }
   const assets = QIN_AUDIO_ASSET_IDS.map((id, order) =>
     validateAsset(manifestAssets[order], id, order),
   );
-  const urls = new Set(assets.map((asset) => asset.url));
-  if (urls.size !== assets.length) throw new Error("Audio pack URLs must be unique");
-  if (!Array.isArray(manifest.sourceRecords) || manifest.sourceRecords.length === 0)
+  if (new Set(assets.map((asset) => asset.url)).size !== assets.length) {
+    throw new Error("Audio pack URLs must be unique");
+  }
+  if (!Array.isArray(manifest.sourceRecords) || manifest.sourceRecords.length === 0) {
     throw new Error("Audio pack source records are missing");
+  }
   return { ...manifest, assets } as unknown as QinAudioPackManifestV1;
 }
 
-export function resolveQinAudioPublicUrl(path: string, baseUrl: string) {
-  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  return `${base}${path.replace(/^\//, "")}`;
-}
+export const resolveQinAudioPublicUrl = (path: string, baseUrl: string) =>
+  `${baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`}${path.replace(/^\//, "")}`;
 
-export function decodedAudioBytes(buffer: Pick<AudioBuffer, "length" | "numberOfChannels">) {
-  return buffer.length * buffer.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;
-}
+export const decodedAudioBytes = (buffer: Pick<AudioBuffer, "length" | "numberOfChannels">) =>
+  buffer.length * buffer.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;

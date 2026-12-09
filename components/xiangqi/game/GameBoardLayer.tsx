@@ -38,6 +38,8 @@ const ALL_SQUARES: readonly Square[] = Object.freeze(
     rank: Math.floor(index / BOARD_FILES),
   })),
 );
+const FLAT_ROTATION: readonly [number, number, number] = [-Math.PI / 2, 0, 0];
+const NO_RAYCAST = () => null;
 
 declare global {
   interface Window {
@@ -45,14 +47,34 @@ declare global {
   }
 }
 
+function writeFlatSquareInstances(
+  mesh: THREE.InstancedMesh | null,
+  squares: readonly Square[],
+  y: number,
+  rotationZ = 0,
+  scale?: readonly [number, number, number],
+  transform = new THREE.Object3D(),
+): void {
+  if (!mesh) return;
+  transform.rotation.set(-Math.PI / 2, 0, rotationZ);
+  if (scale) transform.scale.set(...scale);
+  else transform.scale.set(1, 1, 1);
+  squares.forEach((square, index) => {
+    const [x, , z] = squareToWorld(square);
+    transform.position.set(x, y, z);
+    transform.updateMatrix();
+    mesh.setMatrixAt(index, transform.matrix);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+}
+
 function PieceLodCommitMarker({ lod }: { lod: PieceLod }) {
   useLayoutEffect(() => {
     if (process.env.NODE_ENV === "production") return;
     window.__XIANGQI_COMMITTED_PIECE_LOD__ = lod;
     return () => {
-      if (window.__XIANGQI_COMMITTED_PIECE_LOD__ === lod) {
+      if (window.__XIANGQI_COMMITTED_PIECE_LOD__ === lod)
         delete window.__XIANGQI_COMMITTED_PIECE_LOD__;
-      }
     };
   }, [lod]);
   return null;
@@ -66,32 +88,20 @@ function BoardHitGrid({
   onSquarePress: (square: Square) => void;
 }) {
   const ref = useRef<THREE.InstancedMesh>(null);
-
-  useLayoutEffect(() => {
-    const mesh = ref.current;
-    if (!mesh) return;
-    const transform = new THREE.Object3D();
-    ALL_SQUARES.forEach((square, index) => {
-      const [x, , z] = squareToWorld(square);
-      transform.position.set(x, BOARD_SURFACE_Y + 0.018, z);
-      transform.rotation.set(-Math.PI / 2, 0, 0);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-  }, []);
-
-  const handleClick = (event: ThreeEvent<MouseEvent>) => {
-    if (disabled || event.delta > 6 || event.instanceId === undefined) return;
-    const square = ALL_SQUARES[event.instanceId];
-    if (square) onSquarePress(square);
-  };
+  useLayoutEffect(
+    () => writeFlatSquareInstances(ref.current, ALL_SQUARES, BOARD_SURFACE_Y + 0.018),
+    [],
+  );
 
   return (
     <instancedMesh
       ref={ref}
       args={[undefined, undefined, ALL_SQUARES.length]}
-      onClick={handleClick}
+      onClick={(event: ThreeEvent<MouseEvent>) => {
+        if (disabled || event.delta > 6 || event.instanceId === undefined) return;
+        const square = ALL_SQUARES[event.instanceId];
+        if (square) onSquarePress(square);
+      }}
     >
       <circleGeometry args={[BOARD_HIT_RADIUS, 16]} />
       <meshBasicMaterial colorWrite={false} depthWrite={false} opacity={0.001} transparent />
@@ -107,23 +117,12 @@ function MoveMarkerInstances({
   squares: readonly Square[];
 }) {
   const ref = useRef<THREE.InstancedMesh>(null);
-
-  useLayoutEffect(() => {
-    const mesh = ref.current;
-    if (!mesh) return;
-    const transform = new THREE.Object3D();
-    squares.forEach((square, index) => {
-      const [x, , z] = squareToWorld(square);
-      transform.position.set(x, BOARD_SURFACE_Y + 0.033, z);
-      transform.rotation.set(-Math.PI / 2, 0, 0);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-  }, [squares]);
-
+  useLayoutEffect(
+    () => writeFlatSquareInstances(ref.current, squares, BOARD_SURFACE_Y + 0.033),
+    [squares],
+  );
   return (
-    <instancedMesh ref={ref} args={[undefined, undefined, squares.length]} raycast={() => null}>
+    <instancedMesh ref={ref} args={[undefined, undefined, squares.length]} raycast={NO_RAYCAST}>
       {capture ? <ringGeometry args={[0.48, 0.54, 36]} /> : <circleGeometry args={[0.125, 20]} />}
       <meshBasicMaterial
         color={
@@ -138,18 +137,16 @@ function MoveMarkerInstances({
 }
 
 function LegalMoveMarkers({ game, moves }: { game: GameState; moves: readonly Square[] }) {
-  const legalMoves = useMemo(
-    () => moves.filter((square) => !game.board[boardIndex(square)]),
-    [game.board, moves],
-  );
-  const captureMoves = useMemo(
-    () => moves.filter((square) => Boolean(game.board[boardIndex(square)])),
-    [game.board, moves],
-  );
+  const [legalMoves, captureMoves] = useMemo(() => {
+    const quiet: Square[] = [];
+    const captures: Square[] = [];
+    for (const square of moves) (game.board[boardIndex(square)] ? captures : quiet).push(square);
+    return [quiet, captures] as const;
+  }, [game.board, moves]);
 
   if (moves.length === 0) return null;
   return (
-    <group name="legal-move-markers" raycast={() => null}>
+    <group name="legal-move-markers" raycast={NO_RAYCAST}>
       {legalMoves.length > 0 ? <MoveMarkerInstances capture={false} squares={legalMoves} /> : null}
       {captureMoves.length > 0 ? <MoveMarkerInstances capture squares={captureMoves} /> : null}
     </group>
@@ -158,8 +155,8 @@ function LegalMoveMarkers({ game, moves }: { game: GameState; moves: readonly Sq
 
 function KeyboardFocusMarker({ square }: { square: Square }) {
   return (
-    <group position={squareToWorld(square)} raycast={() => null}>
-      <mesh position={[0, 0.039, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+    <group position={squareToWorld(square)} raycast={NO_RAYCAST}>
+      <mesh position={[0, 0.039, 0]} rotation={FLAT_ROTATION}>
         <ringGeometry args={[0.31, 0.39, 32]} />
         <meshBasicMaterial
           color={QIN_DIORAMA_THEME.states.keyboardFocus.color}
@@ -168,7 +165,7 @@ function KeyboardFocusMarker({ square }: { square: Square }) {
           transparent
         />
       </mesh>
-      <mesh position={[0, 0.041, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+      <mesh position={[0, 0.041, 0]} rotation={FLAT_ROTATION}>
         <ringGeometry args={[0.45, 0.48, 32]} />
         <meshBasicMaterial
           color={QIN_DIORAMA_THEME.materials.chalk}
@@ -198,35 +195,25 @@ const LastMoveMarker = memo(function LastMoveMarker({ move }: { move: MoveRecord
   const destinationColor = geometry.capture ? QIN_DIORAMA_THEME.states.capture.color : factionColor;
 
   return (
-    <group name="last-move-marker" raycast={() => null}>
-      <mesh
-        position={geometry.start}
-        raycast={() => null}
-        renderOrder={5}
-        rotation={[-Math.PI / 2, 0, 0]}
-      >
+    <group name="last-move-marker" raycast={NO_RAYCAST}>
+      <mesh position={geometry.start} raycast={NO_RAYCAST} renderOrder={5} rotation={FLAT_ROTATION}>
         <ringGeometry args={[0.12, 0.18, 28]} />
         <meshBasicMaterial color={factionColor} depthWrite={false} opacity={0.56} transparent />
       </mesh>
       <group position={geometry.midpoint} quaternion={quaternion}>
-        <mesh raycast={() => null} renderOrder={5}>
+        <mesh raycast={NO_RAYCAST} renderOrder={5}>
           <cylinderGeometry args={[0.014, 0.014, geometry.length, 8]} />
           <meshBasicMaterial color={factionColor} depthWrite={false} opacity={0.58} transparent />
         </mesh>
       </group>
-      <mesh
-        position={geometry.end}
-        raycast={() => null}
-        renderOrder={6}
-        rotation={[-Math.PI / 2, 0, 0]}
-      >
+      <mesh position={geometry.end} raycast={NO_RAYCAST} renderOrder={6} rotation={FLAT_ROTATION}>
         <ringGeometry args={geometry.capture ? [0.34, 0.43, 32] : [0.22, 0.31, 32]} />
         <meshBasicMaterial color={destinationColor} depthWrite={false} opacity={0.84} transparent />
       </mesh>
       {geometry.capture ? (
         <mesh
           position={[geometry.end[0], geometry.end[1] + 0.004, geometry.end[2]]}
-          raycast={() => null}
+          raycast={NO_RAYCAST}
           renderOrder={6}
           rotation={[-Math.PI / 2, 0, Math.PI / 4]}
         >
@@ -245,24 +232,19 @@ const LastMoveMarker = memo(function LastMoveMarker({ move }: { move: MoveRecord
 
 function PieceContactShadows({ pieces }: { pieces: readonly ScenePieceSlot<Piece>[] }) {
   const ref = useRef<THREE.InstancedMesh>(null);
-
-  useLayoutEffect(() => {
-    const mesh = ref.current;
-    if (!mesh) return;
-    const transform = new THREE.Object3D();
-    pieces.forEach((piece, index) => {
-      const [x, , z] = squareToWorld(piece.square);
-      transform.position.set(x, BOARD_SURFACE_Y + 0.022, z);
-      transform.rotation.set(-Math.PI / 2, 0, 0);
-      transform.scale.set(0.56, 0.38, 1);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-  }, [pieces]);
-
+  useLayoutEffect(
+    () =>
+      writeFlatSquareInstances(
+        ref.current,
+        pieces.map((p) => p.square),
+        BOARD_SURFACE_Y + 0.022,
+        0,
+        [0.56, 0.38, 1],
+      ),
+    [pieces],
+  );
   return (
-    <instancedMesh ref={ref} args={[undefined, undefined, pieces.length]} raycast={() => null}>
+    <instancedMesh ref={ref} args={[undefined, undefined, pieces.length]} raycast={NO_RAYCAST}>
       <circleGeometry args={[0.62, 20]} />
       <meshBasicMaterial
         color={QIN_DIORAMA_THEME.materials.blackLacquer}
@@ -290,14 +272,14 @@ function FactionMarkerInstances({
     const mesh = ref.current;
     if (!mesh) return;
     const transform = new THREE.Object3D();
-    pieces.forEach((piece, index) => {
-      const [x, y, z] = squareToWorld(piece.square);
-      transform.position.set(x, y + FACTION_MARKER_CLEARANCE, z);
-      transform.rotation.set(-Math.PI / 2, 0, style.rotationZ);
-      transform.updateMatrix();
-      mesh.setMatrixAt(index, transform.matrix);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
+    writeFlatSquareInstances(
+      mesh,
+      pieces.map((p) => p.square),
+      BOARD_SURFACE_Y + FACTION_MARKER_CLEARANCE,
+      style.rotationZ,
+      undefined,
+      transform,
+    );
     mesh.instanceMatrix.clearUpdateRanges();
     mesh.instanceMatrix.addUpdateRange(0, pieces.length * 16);
     if (!movingPiece) return;
@@ -324,7 +306,7 @@ function FactionMarkerInstances({
       ref={ref}
       args={[undefined, undefined, pieces.length]}
       name={`faction-base-markers:${side}`}
-      raycast={() => null}
+      raycast={NO_RAYCAST}
       renderOrder={3}
     >
       <ringGeometry args={[style.innerRadius, style.outerRadius, style.segments]} />
@@ -346,14 +328,15 @@ function FactionBaseMarkers({
   pieces: readonly ScenePieceSlot<Piece>[];
   movingPiece?: MovingPiece | undefined;
 }) {
-  const redPieces = useMemo(() => pieces.filter((piece) => piece.data.side === "red"), [pieces]);
-  const blackPieces = useMemo(
-    () => pieces.filter((piece) => piece.data.side === "black"),
-    [pieces],
-  );
+  const [redPieces, blackPieces] = useMemo(() => {
+    const red: ScenePieceSlot<Piece>[] = [];
+    const black: ScenePieceSlot<Piece>[] = [];
+    for (const p of pieces) (p.data.side === "red" ? red : black).push(p);
+    return [red, black] as const;
+  }, [pieces]);
 
   return (
-    <group name="faction-base-markers" raycast={() => null}>
+    <group name="faction-base-markers" raycast={NO_RAYCAST}>
       {redPieces.length > 0 ? (
         <FactionMarkerInstances pieces={redPieces} movingPiece={movingPiece} side="red" />
       ) : null}
@@ -390,8 +373,6 @@ export function GameBoardLayer({
     presentation.getSnapshot,
     presentation.getSnapshot,
   );
-  // Read the lock at press time: passing it to every actor would re-render all
-  // thirty-two of them whenever a move starts or ends.
   const disabledRef = useRef(disabled);
   useLayoutEffect(() => {
     disabledRef.current = disabled;
@@ -402,7 +383,6 @@ export function GameBoardLayer({
     },
     [onSquarePress],
   );
-  const lastMove = game.history.at(-1) ?? null;
   const active = visual.active;
   const moveEvent = active?.transition.events.find(
     (event) => event.type === "MoveCommitted" || event.type === "MoveUndone",
@@ -444,19 +424,18 @@ export function GameBoardLayer({
       ),
     [game.board],
   );
-  const ghostPiece: Piece | null = captured ? { ...captured, square: captured.square } : null;
   const movingPiece = move
     ? (active?.transition.after.board.find((piece) => piece?.id === move.pieceId) ??
       active?.transition.before.board.find((piece) => piece?.id === move.pieceId) ??
       null)
     : null;
   const qualityProfile = getQualityProfile(quality);
-  const lod = qualityProfile.lod;
+  const { lod } = qualityProfile;
 
   return (
     <group name="interactive-game-layer">
       <BoardHitGrid disabled={disabled} onSquarePress={onSquarePress} />
-      <LastMoveMarker move={lastMove} />
+      <LastMoveMarker move={game.history.at(-1) ?? null} />
       <LegalMoveMarkers game={game} moves={legalMoves} />
       {keyboardSquare ? <KeyboardFocusMarker square={keyboardSquare} /> : null}
       <PieceContactShadows pieces={slots} />
@@ -464,43 +443,40 @@ export function GameBoardLayer({
       <PieceLayer
         movingPiece={pieceMotion}
         slots={slots}
-        renderPiece={(slot) => (
-          <PieceActor
-            actorId={slot.id}
-            animation={
-              terminalLoser === slot.data.side && slot.data.role === "general"
-                ? "destroy"
-                : "idle_loop"
-            }
-            motion={
-              slot.id === movingPieceId
-                ? capture
-                  ? "capture"
-                  : "move"
-                : active && terminalLoser === slot.data.side && slot.data.role === "general"
-                  ? "defeat"
-                  : undefined
-            }
-            presentation={presentation}
-            animations={animations}
-            destroyProgress={
-              terminalLoser === slot.data.side && slot.data.role === "general" ? 0.98 : 0
-            }
-            lod={lod}
-            onPress={handlePiecePress}
-            piece={slot.data}
-            selected={slot.id === selectedPieceId}
-          />
-        )}
+        renderPiece={(slot) => {
+          const defeatedGeneral = terminalLoser === slot.data.side && slot.data.role === "general";
+          return (
+            <PieceActor
+              actorId={slot.id}
+              animation={defeatedGeneral ? "destroy" : "idle_loop"}
+              motion={
+                slot.id === movingPieceId
+                  ? capture
+                    ? "capture"
+                    : "move"
+                  : active && defeatedGeneral
+                    ? "defeat"
+                    : undefined
+              }
+              presentation={presentation}
+              animations={animations}
+              destroyProgress={defeatedGeneral ? 0.98 : 0}
+              lod={lod}
+              onPress={handlePiecePress}
+              piece={slot.data}
+              selected={slot.id === selectedPieceId}
+            />
+          );
+        }}
       />
       <PieceLodCommitMarker lod={lod} />
-      {ghostPiece ? (
+      {captured ? (
         <group
-          position={squareToWorld(ghostPiece.square)}
-          rotation={[0, ghostPiece.side === "red" ? Math.PI : 0, 0]}
+          position={squareToWorld(captured.square)}
+          rotation={[0, captured.side === "red" ? Math.PI : 0, 0]}
         >
           <PieceActor
-            actorId={`captured:${active?.transition.actionId ?? "settled"}:${ghostPiece.id}`}
+            actorId={`captured:${active?.transition.actionId ?? "settled"}:${captured.id}`}
             motion="captured"
             presentation={presentation}
             animations={animations}
@@ -508,7 +484,7 @@ export function GameBoardLayer({
             ghost
             lod={lod}
             onPress={() => undefined}
-            piece={ghostPiece}
+            piece={{ ...captured, square: captured.square }}
             selected={false}
           />
         </group>

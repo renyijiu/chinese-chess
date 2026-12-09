@@ -25,7 +25,6 @@ import {
   type OnlineWireFrame,
   type RematchMessageV1,
   type ResignCommitMessageV1,
-  type ResignMessageV1,
   type ResignRequestMessageV1,
   type SignalingRole,
   type SnapshotMessageV1,
@@ -215,7 +214,12 @@ interface CachedCommandReceipt {
   readonly ackFrame: string;
 }
 
-interface AckExpectation {
+interface TimedTask {
+  timer: unknown;
+  timedOut: boolean;
+}
+
+interface AckExpectation extends TimedTask {
   readonly kind: "move" | "resign-commit";
   readonly messageId: string;
   readonly messageSeq: number;
@@ -224,27 +228,21 @@ interface AckExpectation {
   readonly afterHash: string;
   readonly proposalId: string | null;
   readonly resigningSide: Side | null;
-  timer: unknown;
-  timedOut: boolean;
 }
 
-interface LocalResignProposal {
+interface LocalResignProposal extends TimedTask {
   readonly proposalId: string;
   readonly messageSeq: number;
   readonly resigningSide: Side;
   readonly knownRevision: number;
   readonly knownHash: string;
-  timer: unknown;
-  timedOut: boolean;
 }
 
-interface OutstandingPing {
+interface OutstandingPing extends TimedTask {
   readonly nonce: string;
   readonly purpose: OnlineLivenessPurposeV1;
   readonly revision: number;
   readonly hash: string;
-  timer: unknown;
-  timedOut: boolean;
 }
 
 interface ActiveRematchProposal extends OnlineRematchProposal {
@@ -256,43 +254,53 @@ const DEFAULT_ACK_TIMEOUT_MS = 12_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_PONG_TIMEOUT_MS = 20_000;
 
-function oppositeSide(side: Side): Side {
-  return side === "red" ? "black" : "red";
-}
-
-function oppositeRole(role: SignalingRole): SignalingRole {
-  return role === "host" ? "guest" : "host";
-}
-
-function actionFailure(
+const oppositeSide = (side: Side): Side => (side === "red" ? "black" : "red");
+const oppositeRole = (role: SignalingRole): SignalingRole => (role === "host" ? "guest" : "host");
+const actionFailure = (
   reason: OnlineCoordinatorActionFailureReason,
-): OnlineCoordinatorActionResult {
-  return { ok: false, reason };
-}
+): OnlineCoordinatorActionResult => ({ ok: false, reason });
 
-function commandSignature(message: CommandMessageV1): string {
-  return JSON.stringify({
-    commandId: message.commandId,
-    actorSide: message.actorSide,
-    expectedRevision: message.expectedRevision,
-    beforeHash: message.beforeHash,
-    command: message.command,
-    afterRevision: message.afterRevision,
-    afterHash: message.afterHash,
-  });
-}
+const REMATCH_KEYS = [
+  "proposalId",
+  "nextMatchId",
+  "nextRematchIndex",
+  "hostSide",
+  "terminalRevision",
+  "terminalHash",
+] as const;
 
-function resignSignature(message: ResignCommitMessageV1): string {
-  return JSON.stringify({
-    proposalId: message.proposalId,
-    commandId: message.commandId,
-    resigningSide: message.resigningSide,
-    expectedRevision: message.expectedRevision,
-    beforeHash: message.beforeHash,
-    afterRevision: message.afterRevision,
-    afterHash: message.afterHash,
-  });
-}
+type RematchCore = Pick<OnlineRematchProposal, (typeof REMATCH_KEYS)[number]>;
+
+const pickRematchCore = (src: RematchCore): RematchCore => ({
+  proposalId: src.proposalId,
+  nextMatchId: src.nextMatchId,
+  nextRematchIndex: src.nextRematchIndex,
+  hostSide: src.hostSide,
+  terminalRevision: src.terminalRevision,
+  terminalHash: src.terminalHash,
+});
+
+const commandSignature = (m: CommandMessageV1): string =>
+  JSON.stringify([
+    m.commandId,
+    m.actorSide,
+    m.expectedRevision,
+    m.beforeHash,
+    m.command,
+    m.afterRevision,
+    m.afterHash,
+  ]);
+
+const resignSignature = (m: ResignCommitMessageV1): string =>
+  JSON.stringify([
+    m.proposalId,
+    m.commandId,
+    m.resigningSide,
+    m.expectedRevision,
+    m.beforeHash,
+    m.afterRevision,
+    m.afterHash,
+  ]);
 
 /**
  * Serializes the online protocol around injected authoritative game callbacks.
@@ -300,14 +308,7 @@ function resignSignature(message: ResignCommitMessageV1): string {
  * mutable game state itself.
  */
 export class OnlineMatchCoordinator {
-  readonly #identity: OnlineMatchIdentity;
-  readonly #send: OnlineMatchCoordinatorOptions["send"];
-  readonly #getGame: OnlineMatchCoordinatorOptions["getGame"];
-  readonly #commitCommand: OnlineMatchCoordinatorOptions["commitCommand"];
-  readonly #installRecoveredGame: OnlineMatchCoordinatorOptions["installRecoveredGame"];
-  readonly #digest: OnlineMatchCoordinatorOptions["digest"];
-  readonly #createId: OnlineMatchCoordinatorOptions["createId"];
-  readonly #timers: OnlineMatchCoordinatorTimers;
+  readonly #options: OnlineMatchCoordinatorOptions;
   readonly #ackTimeoutMs: number;
   readonly #heartbeatIntervalMs: number;
   readonly #pongTimeoutMs: number;
@@ -335,18 +336,10 @@ export class OnlineMatchCoordinator {
   #snapshot: OnlineMatchCoordinatorSnapshot;
 
   constructor(options: OnlineMatchCoordinatorOptions) {
-    this.#identity = options.identity;
-    this.#send = options.send;
-    this.#getGame = options.getGame;
-    this.#commitCommand = options.commitCommand;
-    this.#installRecoveredGame = options.installRecoveredGame;
-    this.#digest = options.digest;
-    this.#createId = options.createId;
-    this.#timers = options.timers;
+    this.#options = { ...options };
     this.#ackTimeoutMs = options.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
     this.#heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.#pongTimeoutMs = options.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
-    const game = options.getGame();
     this.#snapshot = Object.freeze({
       phase: "idle",
       localReady: false,
@@ -365,7 +358,7 @@ export class OnlineMatchCoordinator {
       }),
       issue: null,
       error: null,
-      revision: game.revision,
+      revision: options.getGame().revision,
       hash: null,
     });
   }
@@ -384,21 +377,13 @@ export class OnlineMatchCoordinator {
   }
 
   start(): Promise<OnlineCoordinatorActionResult> {
-    return this.#enqueueAction(async (generation) => {
+    return this.#runGuardedAction("send-failed", async (generation) => {
       if (this.#snapshot.phase !== "idle") return actionFailure("already-started");
       this.#publish({ phase: "handshaking", error: null });
-      try {
-        const current = await this.#fingerprint();
-        if (!this.#isCurrent(generation)) return actionFailure("disposed");
-        this.#publishFingerprint(current);
-        return this.#sendHello(current, generation) ? { ok: true } : actionFailure("send-failed");
-      } catch {
-        if (this.#isCurrent(generation))
-          this.#lock("failed", "internal-error", true, 0, generation);
-        return this.#isCurrent(generation)
-          ? actionFailure("send-failed")
-          : actionFailure("disposed");
-      }
+      const current = await this.#fingerprint();
+      if (!this.#isCurrent(generation)) return actionFailure("disposed");
+      this.#publishFingerprint(current);
+      return this.#sendHello(current, generation) ? { ok: true } : actionFailure("send-failed");
     });
   }
 
@@ -412,184 +397,152 @@ export class OnlineMatchCoordinator {
             : decoded.error.code === "size"
               ? "message-too-large"
               : "invalid-message";
-        this.#lock("failed", code, true, 0, generation);
-        return;
+        return this.#fail(code, 0, generation);
       }
       const message = decoded.value;
       if (!this.#hasRemoteIdentity(message)) {
-        this.#lock("failed", "identity-mismatch", true, message.seq, generation);
-        return;
+        return this.#fail("identity-mismatch", message.seq, generation);
       }
       if (message.seq < this.#nextRemoteSeq) {
         if (message.type === "command") {
           if (this.#receipts.has(message.commandId)) {
-            this.#replayCachedReceipt(message, generation);
+            this.#replayReceipt(
+              message.commandId,
+              message.seq,
+              commandSignature(message),
+              generation,
+              false,
+            );
           } else {
-            this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
+            this.#repair("protocol-violation", message.seq, generation);
           }
         } else if (message.type === "resign" && message.action === "commit") {
-          this.#replayCachedResignReceipt(message, generation);
+          this.#replayReceipt(
+            message.commandId,
+            message.seq,
+            resignSignature(message),
+            generation,
+            true,
+          );
         }
         return;
       }
       if (message.seq > this.#nextRemoteSeq) {
-        this.#lock("repair-required", "sequence-gap", true, message.seq, generation);
-        return;
+        return this.#repair("sequence-gap", message.seq, generation);
       }
       this.#nextRemoteSeq += 1;
 
       switch (message.type) {
         case "hello":
-          await this.#handleHello(message, generation);
-          return;
+          return this.#handleHello(message, generation);
         case "ready":
-          await this.#handleReady(message, generation);
-          return;
+          return this.#handleReady(message, generation);
         case "command":
-          await this.#handleRemoteCommand(message, generation);
-          return;
+          return this.#handleRemoteCommand(message, generation);
         case "ack":
-          await this.#handleAck(message, generation);
-          return;
+          return this.#handleAck(message, generation);
         case "snapshot-request":
-          await this.#handleSnapshotRequest(message, generation);
-          return;
+          return this.#handleSnapshotRequest(message, generation);
         case "snapshot":
-          await this.#handleSnapshot(message, generation);
-          return;
+          return this.#handleSnapshot(message, generation);
         case "ping":
-          await this.#handlePing(message, generation);
-          return;
+          return this.#handlePing(message, generation);
         case "pong":
-          await this.#handlePong(message, generation);
-          return;
+          return this.#handlePong(message, generation);
         case "error":
-          this.#handleRemoteError(message);
-          return;
+          return this.#handleRemoteError(message);
         case "resign":
-          await this.#handleResign(message, generation);
-          return;
+          return message.action === "request"
+            ? this.#handleResignRequest(message, generation)
+            : this.#handleResignCommit(message, generation);
         case "rematch":
-          await this.#handleRematch(message, generation);
-          return;
+          return this.#handleRematch(message, generation);
       }
     });
   }
 
   setLocalReady(): Promise<OnlineCoordinatorActionResult> {
-    return this.#enqueueAction(async (generation) => {
+    return this.#runGuardedAction("send-failed", async (generation) => {
       if (this.#snapshot.phase !== "awaiting-ready" && this.#snapshot.phase !== "playable") {
         return actionFailure("invalid-phase");
       }
       this.#publish({ localReady: true });
-      try {
-        const current = await this.#fingerprint();
-        if (!this.#isCurrent(generation)) return actionFailure("disposed");
-        if (!this.#readyMatches(current)) {
-          this.#lock("repair-required", "position-mismatch", true, 0, generation);
-          return actionFailure("state-mismatch");
-        }
-        if (!this.#sendReady(current, generation)) return actionFailure("send-failed");
-        this.#publishPlayableIfReady(current.game);
-        return { ok: true };
-      } catch {
-        if (this.#isCurrent(generation))
-          this.#lock("failed", "internal-error", true, 0, generation);
-        return this.#isCurrent(generation)
-          ? actionFailure("send-failed")
-          : actionFailure("disposed");
+      const current = await this.#fingerprint();
+      if (!this.#isCurrent(generation)) return actionFailure("disposed");
+      if (!this.#readyMatches(current)) {
+        this.#repair("position-mismatch", 0, generation);
+        return actionFailure("state-mismatch");
       }
+      if (!this.#sendReady(current, generation)) return actionFailure("send-failed");
+      this.#publishPlayableIfReady(current.game);
+      return { ok: true };
     });
   }
 
   submitLocalMove(command: MoveCommand): Promise<OnlineCoordinatorActionResult> {
-    return this.#enqueueAction(async (generation) => {
+    return this.#runGuardedAction("commit-failed", async (generation) => {
       if (this.#snapshot.phase !== "playable" || this.#hasPendingWork() || !this.#canInteract()) {
         return actionFailure("invalid-phase");
       }
-
-      try {
-        const before = await this.#fingerprint();
-        if (!this.#isCurrent(generation)) return actionFailure("disposed");
-        if (
-          before.game.status.kind !== "playing" ||
-          before.game.sideToMove !== this.#identity.localSide
-        ) {
-          return actionFailure("not-local-turn");
-        }
-        if (!this.#snapshotMatches(before)) {
-          this.#lock("repair-required", "position-mismatch", true, 0, generation);
-          return actionFailure("state-mismatch");
-        }
-
-        const preview = dispatch(before.game, command);
-        if (preview.error) return actionFailure("invalid-command");
-        const previewFingerprint = await this.#fingerprint(preview.state);
-        const afterHash = previewFingerprint.hash;
-        if (!this.#isCurrent(generation)) return actionFailure("disposed");
-        const commandId = this.#createId();
-        const receipt = await this.#commitCommand(command, {
-          origin: "local",
-          actorSide: this.#identity.localSide,
-          commandId,
-          senderPeerId: this.#identity.localPeerId,
-          messageSeq: null,
-        });
-        if (!this.#isCurrent(generation)) return actionFailure("disposed");
-        if (receipt.status !== "committed") {
-          this.#lock("failed", "internal-error", true, 0, generation);
-          return actionFailure("commit-failed");
-        }
-
-        const actual = await this.#fingerprint();
-        if (!this.#isCurrent(generation)) return actionFailure("disposed");
-        if (actual.revision !== preview.state.revision || actual.hash !== afterHash) {
-          this.#publishFingerprint(actual);
-          this.#lock("repair-required", "position-mismatch", true, 0, generation);
-          return actionFailure("state-mismatch");
-        }
-        this.#publishFingerprint(actual);
-
-        const prepared = this.#prepareMessage({
-          type: "command",
-          commandId,
-          actorSide: this.#identity.localSide,
-          expectedRevision: before.revision,
-          beforeHash: before.hash,
-          command: { type: "move", from: command.from, to: command.to },
-          afterRevision: actual.revision,
-          afterHash: actual.hash,
-        });
-        if (!prepared) {
-          this.#lock("failed", "internal-error", true, 0, generation);
-          return actionFailure("send-failed");
-        }
-        this.#addAckExpectation(
-          {
-            kind: "move",
-            messageId: commandId,
-            messageSeq: prepared.message.seq,
-            expectedRevision: before.revision,
-            afterRevision: actual.revision,
-            afterHash: actual.hash,
-            proposalId: null,
-            resigningSide: null,
-            timer: null,
-            timedOut: false,
-          },
-          generation,
-        );
-        if (!this.#transmitAuthoritative(prepared, generation)) {
-          return actionFailure("send-failed");
-        }
-        return { ok: true };
-      } catch {
-        if (this.#isCurrent(generation))
-          this.#lock("failed", "internal-error", true, 0, generation);
-        return this.#isCurrent(generation)
-          ? actionFailure("commit-failed")
-          : actionFailure("disposed");
+      const { identity } = this.#options;
+      const before = await this.#fingerprint();
+      if (!this.#isCurrent(generation)) return actionFailure("disposed");
+      if (before.game.status.kind !== "playing" || before.game.sideToMove !== identity.localSide) {
+        return actionFailure("not-local-turn");
       }
+      if (!this.#snapshotMatches(before)) {
+        this.#repair("position-mismatch", 0, generation);
+        return actionFailure("state-mismatch");
+      }
+
+      const commandId = this.#options.createId();
+      const committed = await this.#commitAndVerify(
+        before,
+        command,
+        {
+          origin: "local",
+          actorSide: identity.localSide,
+          commandId,
+          senderPeerId: identity.localPeerId,
+          messageSeq: null,
+        },
+        generation,
+        { lockOnPreviewError: false, publishOnMismatch: true },
+      );
+      if (!committed.ok) return actionFailure(committed.reason);
+
+      const prepared = this.#prepareMessage({
+        type: "command",
+        commandId,
+        actorSide: identity.localSide,
+        expectedRevision: before.revision,
+        beforeHash: before.hash,
+        command: { type: "move", from: command.from, to: command.to },
+        afterRevision: committed.actual.revision,
+        afterHash: committed.actual.hash,
+      });
+      if (!prepared) {
+        this.#fail("internal-error", 0, generation);
+        return actionFailure("send-failed");
+      }
+      this.#addAckExpectation(
+        {
+          kind: "move",
+          messageId: commandId,
+          messageSeq: prepared.message.seq,
+          expectedRevision: before.revision,
+          afterRevision: committed.actual.revision,
+          afterHash: committed.actual.hash,
+          proposalId: null,
+          resigningSide: null,
+          timer: null,
+          timedOut: false,
+        },
+        generation,
+      );
+      return this.#transmitAuthoritative(prepared, generation)
+        ? { ok: true }
+        : actionFailure("send-failed");
     });
   }
 
@@ -607,12 +560,13 @@ export class OnlineMatchCoordinator {
       if (current.game.status.kind !== "playing" || !this.#snapshotMatches(current)) {
         return actionFailure("invalid-phase");
       }
-      const proposalId = this.#createId();
+      const { localSide } = this.#options.identity;
+      const proposalId = this.#options.createId();
       const prepared = this.#prepareMessage({
         type: "resign",
         action: "request",
         proposalId,
-        resigningSide: this.#identity.localSide,
+        resigningSide: localSide,
         knownRevision: current.revision,
         knownHash: current.hash,
       });
@@ -620,14 +574,14 @@ export class OnlineMatchCoordinator {
       const proposal: LocalResignProposal = {
         proposalId,
         messageSeq: prepared.message.seq,
-        resigningSide: this.#identity.localSide,
+        resigningSide: localSide,
         knownRevision: current.revision,
         knownHash: current.hash,
         timer: null,
         timedOut: false,
       };
       this.#localResign = proposal;
-      this.#scheduleResignRequestTimeout(proposal, generation);
+      this.#armAckTimer(proposal, generation, () => this.#localResign === proposal, proposalId);
       this.#publishPending();
       return { ok: true };
     });
@@ -636,14 +590,25 @@ export class OnlineMatchCoordinator {
   requestRematch(): Promise<OnlineCoordinatorActionResult> {
     return this.#enqueueAction(async (generation) => {
       if (!this.#canUseRematch() || !this.#canInteract()) return actionFailure("unsupported");
-      if (this.#activeRematch) {
-        const hostMayOverrideRemote =
-          this.#identity.signalingRole === "host" && this.#activeRematch.owner === "remote";
-        if (!hostMayOverrideRemote) return actionFailure("invalid-phase");
+      if (
+        this.#activeRematch &&
+        !(this.#options.identity.signalingRole === "host" && this.#activeRematch.owner === "remote")
+      ) {
+        return actionFailure("invalid-phase");
       }
       const current = await this.#fingerprint();
       if (!this.#isCurrent(generation)) return actionFailure("disposed");
-      const proposal = this.#createRematchProposal(current, "local");
+      const proposal = this.#buildRematchProposal(
+        {
+          proposalId: this.#options.createId(),
+          nextMatchId: this.#options.createId(),
+          nextRematchIndex: (this.#options.identity.rematchIndex ?? 0) + 1,
+          hostSide: oppositeSide(this.#currentHostSide()),
+          terminalRevision: current.revision,
+          terminalHash: current.hash,
+        },
+        "local",
+      );
       if (!this.#sendRematch("request", proposal, generation)) return actionFailure("send-failed");
       this.#activeRematch = proposal;
       this.#publishRematch("requested", proposal, null);
@@ -652,49 +617,23 @@ export class OnlineMatchCoordinator {
   }
 
   acceptRematch(): Promise<OnlineCoordinatorActionResult> {
-    return this.#respondToRematch("accept");
+    return this.#respondToRematch("accept", "remote", "agreed", false);
   }
 
   declineRematch(): Promise<OnlineCoordinatorActionResult> {
-    return this.#respondToRematch("decline");
+    return this.#respondToRematch("decline", "remote", "declined", true);
   }
 
   cancelRematch(): Promise<OnlineCoordinatorActionResult> {
-    return this.#enqueueAction(async (generation) => {
-      const proposal = this.#activeRematch;
-      if (
-        !this.#canUseRematch() ||
-        !proposal ||
-        proposal.owner !== "local" ||
-        !this.#canInteract()
-      ) {
-        return actionFailure("invalid-phase");
-      }
-      if (!this.#sendRematch("cancel", proposal, generation)) return actionFailure("send-failed");
-      this.#activeRematch = null;
-      this.#publishRematch("cancelled", null, null);
-      return { ok: true };
-    });
+    return this.#respondToRematch("cancel", "local", "cancelled", true);
   }
 
   setTransportAvailable(available: boolean): Promise<void> {
-    if (this.#snapshot.phase === "disposed" || this.#transportAvailable === available) {
-      return this.#chain;
-    }
-    this.#transportAvailable = available;
-    this.#publishControl();
-    if (this.#hasStickyPhase()) return this.#chain;
-    if (!available) this.#pauseForLifecycle("transport-unavailable");
-    return available ? this.#resumeAfterLifecycle() : this.#chain;
+    return this.#setLifecycleFlag("transport-unavailable", available);
   }
 
   setVisible(visible: boolean): Promise<void> {
-    if (this.#snapshot.phase === "disposed" || this.#visible === visible) return this.#chain;
-    this.#visible = visible;
-    this.#publishControl();
-    if (this.#hasStickyPhase()) return this.#chain;
-    if (!visible) this.#pauseForLifecycle("hidden");
-    return visible ? this.#resumeAfterLifecycle() : this.#chain;
+    return this.#setLifecycleFlag("hidden", visible);
   }
 
   dispose(): void {
@@ -708,53 +647,67 @@ export class OnlineMatchCoordinator {
     this.#authoritativeOutbox.length = 0;
     this.#localResign = null;
     this.#activeRematch = null;
-    this.#publish({
-      phase: "disposed",
-      pending: null,
-      issue: null,
-      error: null,
-    });
+    this.#publish({ phase: "disposed", pending: null, issue: null, error: null });
     this.#subscribers.clear();
+  }
+
+  #setLifecycleFlag(kind: "transport-unavailable" | "hidden", active: boolean): Promise<void> {
+    const current = kind === "hidden" ? this.#visible : this.#transportAvailable;
+    if (this.#snapshot.phase === "disposed" || current === active) return this.#chain;
+    if (kind === "hidden") this.#visible = active;
+    else this.#transportAvailable = active;
+    this.#publishControl();
+    if (this.#hasStickyPhase()) return this.#chain;
+    if (!active) this.#pauseForLifecycle(kind);
+    return active ? this.#resumeAfterLifecycle() : this.#chain;
+  }
+
+  #runGuardedAction(
+    fallbackReason: OnlineCoordinatorActionFailureReason,
+    work: (generation: number) => Promise<OnlineCoordinatorActionResult>,
+  ): Promise<OnlineCoordinatorActionResult> {
+    return this.#enqueueAction(async (generation) => {
+      try {
+        return await work(generation);
+      } catch {
+        if (!this.#isCurrent(generation)) return actionFailure("disposed");
+        this.#fail("internal-error", 0, generation);
+        return actionFailure(fallbackReason);
+      }
+    });
+  }
+
+  #enqueue<T>(run: (generation: number) => Promise<T>): Promise<T> {
+    const generation = this.#generation;
+    const pending = this.#chain.then(() => run(generation));
+    this.#chain = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending;
   }
 
   #enqueueAction(
     work: (generation: number) => Promise<OnlineCoordinatorActionResult>,
   ): Promise<OnlineCoordinatorActionResult> {
-    const generation = this.#generation;
-    const pending = this.#chain.then(() =>
-      this.#isCurrent(generation) ? work(generation) : actionFailure("disposed"),
+    return this.#enqueue((g) =>
+      this.#isCurrent(g) ? work(g) : Promise.resolve(actionFailure("disposed")),
     );
-    this.#chain = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
   }
 
   #enqueueVoid(work: (generation: number) => Promise<void>): Promise<void> {
-    const generation = this.#generation;
-    const pending = this.#chain.then(async () => {
-      if (!this.#isCurrent(generation)) return;
+    return this.#enqueue(async (g) => {
+      if (!this.#isCurrent(g)) return;
       try {
-        await work(generation);
+        await work(g);
       } catch {
-        if (this.#isCurrent(generation))
-          this.#lock("failed", "internal-error", true, 0, generation);
+        if (this.#isCurrent(g)) this.#fail("internal-error", 0, g);
       }
     });
-    this.#chain = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
   }
 
   #isCurrent(generation: number): boolean {
     return generation === this.#generation && this.#snapshot.phase !== "disposed";
-  }
-
-  #canSend(): boolean {
-    return this.#transportAvailable;
   }
 
   #canInteract(): boolean {
@@ -766,21 +719,23 @@ export class OnlineMatchCoordinator {
   }
 
   #hasStickyPhase(): boolean {
-    return (
-      this.#snapshot.phase === "failed" ||
-      this.#snapshot.phase === "repair-required" ||
-      this.#snapshot.phase === "disposed"
-    );
+    const { phase } = this.#snapshot;
+    return phase === "failed" || phase === "repair-required" || phase === "disposed";
   }
 
   #hasPendingWork(): boolean {
     return this.#pendingAcks.size > 0 || this.#localResign !== null;
   }
 
-  async #fingerprint(game = this.#getGame()): Promise<GameFingerprint> {
+  #clearTimer(handle: unknown): null {
+    if (handle != null) this.#options.timers.clearTimeout(handle);
+    return null;
+  }
+
+  async #fingerprint(game = this.#options.getGame()): Promise<GameFingerprint> {
     if (this.#fingerprintCache?.game === game) return this.#fingerprintCache;
     const serialized = serializeGame(game);
-    const hash = await this.#digest(serialized);
+    const hash = await this.#options.digest(serialized);
     const fingerprint = { game, serialized, revision: game.revision, hash };
     this.#fingerprintCache = fingerprint;
     return fingerprint;
@@ -879,7 +834,7 @@ export class OnlineMatchCoordinator {
       ? this.#snapshot.phase
       : pending
         ? "awaiting-ack"
-        : this.#activePhaseForGame(this.#getGame());
+        : this.#activePhaseForGame(this.#options.getGame());
     this.#publish({ pending, phase, error: null });
     this.#refreshHeartbeat();
   }
@@ -897,38 +852,40 @@ export class OnlineMatchCoordinator {
   }
 
   #prepareMessage(payload: OutgoingPayload): PreparedMessage | null {
+    const { identity } = this.#options;
     const message = {
       ...payload,
       v: ONLINE_PROTOCOL_VERSION,
-      pairingId: this.#identity.pairingId,
-      sessionId: this.#identity.sessionId,
-      matchId: this.#identity.matchId,
-      senderPeerId: this.#identity.localPeerId,
+      pairingId: identity.pairingId,
+      sessionId: identity.sessionId,
+      matchId: identity.matchId,
+      senderPeerId: identity.localPeerId,
       seq: this.#nextLocalSeq,
     } as OnlineMessageV1;
     const encoded = encodeOnlineMessageV1(message);
     return encoded.ok ? { message, frame: encoded.value } : null;
   }
 
-  #transmit(prepared: PreparedMessage, generation: number): boolean {
-    if (!this.#isCurrent(generation) || !this.#canSend()) return false;
-    let result: OnlineCoordinatorSendResult;
+  #sendRawFrame(frame: string, relatedSeq: number, generation: number): boolean {
     try {
-      result = this.#send(prepared.frame);
+      if (this.#options.send(frame).ok) return true;
     } catch {
-      result = { ok: false, reason: "send-error" };
+      // Handled uniformly below.
     }
-    if (!result.ok) {
-      this.#lock("failed", "internal-error", true, prepared.message.seq, generation, false);
-      return false;
-    }
+    this.#fail("internal-error", relatedSeq, generation, false);
+    return false;
+  }
+
+  #transmit(prepared: PreparedMessage, generation: number): boolean {
+    if (!this.#isCurrent(generation) || !this.#transportAvailable) return false;
+    if (!this.#sendRawFrame(prepared.frame, prepared.message.seq, generation)) return false;
     this.#nextLocalSeq += 1;
     return true;
   }
 
   #transmitAuthoritative(prepared: PreparedMessage, generation: number): boolean {
     if (!this.#isCurrent(generation)) return false;
-    if (!this.#canSend()) {
+    if (!this.#transportAvailable) {
       this.#authoritativeOutbox.push(prepared);
       this.#nextLocalSeq += 1;
       return true;
@@ -937,20 +894,10 @@ export class OnlineMatchCoordinator {
   }
 
   #flushAuthoritativeOutbox(generation: number): boolean {
-    if (!this.#isCurrent(generation) || !this.#canSend()) return false;
+    if (!this.#isCurrent(generation) || !this.#transportAvailable) return false;
     while (this.#authoritativeOutbox.length > 0) {
-      const prepared = this.#authoritativeOutbox[0];
-      if (!prepared) break;
-      try {
-        const result = this.#send(prepared.frame);
-        if (!result.ok) {
-          this.#lock("failed", "internal-error", true, prepared.message.seq, generation, false);
-          return false;
-        }
-      } catch {
-        this.#lock("failed", "internal-error", true, prepared.message.seq, generation, false);
-        return false;
-      }
+      const prepared = this.#authoritativeOutbox[0]!;
+      if (!this.#sendRawFrame(prepared.frame, prepared.message.seq, generation)) return false;
       this.#authoritativeOutbox.shift();
     }
     return true;
@@ -959,20 +906,21 @@ export class OnlineMatchCoordinator {
   #sendPayload(payload: OutgoingPayload, generation: number): PreparedMessage | null {
     const prepared = this.#prepareMessage(payload);
     if (!prepared) {
-      this.#lock("failed", "internal-error", true, 0, generation);
+      this.#fail("internal-error", 0, generation);
       return null;
     }
     return this.#transmit(prepared, generation) ? prepared : null;
   }
 
   #sendHello(current: GameFingerprint, generation: number): boolean {
+    const { identity } = this.#options;
     return (
       this.#sendPayload(
         {
           type: "hello",
-          intent: this.#identity.intent,
-          signalingRole: this.#identity.signalingRole,
-          side: this.#identity.localSide,
+          intent: identity.intent,
+          signalingRole: identity.signalingRole,
+          side: identity.localSide,
           gameSchemaVersion: XIANGQI_SCHEMA_VERSION,
           ruleset: POPULAR_RULESET_ID,
           revision: current.revision,
@@ -987,15 +935,14 @@ export class OnlineMatchCoordinator {
   #sendReady(current: GameFingerprint, generation: number): boolean {
     const key = `${current.revision}:${current.hash}`;
     if (this.#readySentKey === key) return true;
-    const sent = this.#sendPayload(
-      {
-        type: "ready",
-        revision: current.revision,
-        positionHash: current.hash,
-      },
-      generation,
-    );
-    if (!sent) return false;
+    if (
+      !this.#sendPayload(
+        { type: "ready", revision: current.revision, positionHash: current.hash },
+        generation,
+      )
+    ) {
+      return false;
+    }
     this.#readySentKey = key;
     return true;
   }
@@ -1006,12 +953,11 @@ export class OnlineMatchCoordinator {
     relatedSeq: number,
     generation: number,
   ): void {
-    if (!this.#isCurrent(generation) || !this.#canSend()) return;
+    if (!this.#isCurrent(generation) || !this.#transportAvailable) return;
     const prepared = this.#prepareMessage({ type: "error", code, fatal, relatedSeq });
     if (!prepared) return;
     try {
-      const result = this.#send(prepared.frame);
-      if (result.ok) this.#nextLocalSeq += 1;
+      if (this.#options.send(prepared.frame).ok) this.#nextLocalSeq += 1;
     } catch {
       return;
     }
@@ -1020,7 +966,6 @@ export class OnlineMatchCoordinator {
   #lock(
     phase: "repair-required" | "failed",
     code: OnlineErrorCodeV1,
-    fatal: boolean,
     relatedSeq: number,
     generation: number,
     emit = true,
@@ -1035,9 +980,17 @@ export class OnlineMatchCoordinator {
       phase,
       pending: null,
       issue: null,
-      error: Object.freeze({ code, fatal, relatedSeq }),
+      error: Object.freeze({ code, fatal: true, relatedSeq }),
     });
-    if (emit) this.#trySendError(code, fatal, relatedSeq, generation);
+    if (emit) this.#trySendError(code, true, relatedSeq, generation);
+  }
+
+  #repair(code: OnlineErrorCodeV1, seq: number, gen: number): void {
+    this.#lock("repair-required", code, seq, gen);
+  }
+
+  #fail(code: OnlineErrorCodeV1, seq: number, gen: number, emit = true): void {
+    this.#lock("failed", code, seq, gen, emit);
   }
 
   #rejectWithoutMutation(code: OnlineErrorCodeV1, relatedSeq: number, generation: number): void {
@@ -1046,51 +999,98 @@ export class OnlineMatchCoordinator {
   }
 
   #hasRemoteIdentity(message: OnlineMessageV1): boolean {
+    const { identity } = this.#options;
     return (
-      message.pairingId === this.#identity.pairingId &&
-      message.sessionId === this.#identity.sessionId &&
-      message.matchId === this.#identity.matchId &&
-      message.senderPeerId === this.#identity.remotePeerId &&
-      message.senderPeerId !== this.#identity.localPeerId
+      message.pairingId === identity.pairingId &&
+      message.sessionId === identity.sessionId &&
+      message.matchId === identity.matchId &&
+      message.senderPeerId === identity.remotePeerId &&
+      message.senderPeerId !== identity.localPeerId
     );
   }
 
-  async #handleHello(message: HelloMessageV1, generation: number): Promise<void> {
+  async #commitAndVerify(
+    before: GameFingerprint,
+    command: GameCommand,
+    context: OnlineCommitContext,
+    generation: number,
+    options: {
+      expectedAfter?: { revision: number; hash: string };
+      lockOnPreviewError: boolean;
+      publishOnMismatch: boolean;
+    },
+  ): Promise<
+    | { ok: true; actual: GameFingerprint }
+    | { ok: false; reason: OnlineCoordinatorActionFailureReason }
+  > {
+    const relatedSeq = context.messageSeq ?? 0;
+    const preview = dispatch(before.game, command);
+    if (preview.error) {
+      if (options.lockOnPreviewError) this.#repair("invalid-command", relatedSeq, generation);
+      return { ok: false, reason: "invalid-command" };
+    }
+    const expected = await this.#fingerprint(preview.state);
+    if (!this.#isCurrent(generation)) return { ok: false, reason: "disposed" };
     if (
-      message.signalingRole !== oppositeRole(this.#identity.signalingRole) ||
-      message.side !== oppositeSide(this.#identity.localSide) ||
-      message.intent !== this.#identity.intent ||
+      options.expectedAfter &&
+      (options.expectedAfter.revision !== expected.revision ||
+        options.expectedAfter.hash !== expected.hash)
+    ) {
+      this.#repair("position-mismatch", relatedSeq, generation);
+      return { ok: false, reason: "state-mismatch" };
+    }
+    const receipt = await this.#options.commitCommand(command, context);
+    if (!this.#isCurrent(generation)) return { ok: false, reason: "disposed" };
+    if (receipt.status !== "committed") {
+      this.#fail("internal-error", relatedSeq, generation);
+      return { ok: false, reason: "commit-failed" };
+    }
+    const actual = await this.#fingerprint();
+    if (!this.#isCurrent(generation)) return { ok: false, reason: "disposed" };
+    const targetRev = options.expectedAfter?.revision ?? expected.revision;
+    const targetHash = options.expectedAfter?.hash ?? expected.hash;
+    if (actual.revision !== targetRev || actual.hash !== targetHash) {
+      if (options.publishOnMismatch) this.#publishFingerprint(actual);
+      this.#repair("position-mismatch", relatedSeq, generation);
+      return { ok: false, reason: "state-mismatch" };
+    }
+    this.#publishFingerprint(actual);
+    return { ok: true, actual };
+  }
+
+  async #handleHello(message: HelloMessageV1, generation: number): Promise<void> {
+    const { identity } = this.#options;
+    if (
+      message.signalingRole !== oppositeRole(identity.signalingRole) ||
+      message.side !== oppositeSide(identity.localSide) ||
+      message.intent !== identity.intent ||
       message.gameSchemaVersion !== XIANGQI_SCHEMA_VERSION ||
       message.ruleset !== POPULAR_RULESET_ID
     ) {
-      this.#lock("failed", "identity-mismatch", true, message.seq, generation);
-      return;
+      return this.#fail("identity-mismatch", message.seq, generation);
     }
 
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
     this.#publishFingerprint(current);
     const snapshotSupported = message.features.includes("snapshot-v1");
+    const rematchSupported = message.features.includes("rematch-v1");
     this.#remoteHello = {
       revision: message.revision,
       hash: message.positionHash,
       snapshotSupported,
-      rematchSupported: message.features.includes("rematch-v1"),
+      rematchSupported,
     };
     this.#readySentKey = null;
     this.#publish({
       remoteReady: false,
       error: null,
-      rematch: Object.freeze({
-        ...this.#snapshot.rematch,
-        supported: message.features.includes("rematch-v1"),
-      }),
+      rematch: Object.freeze({ ...this.#snapshot.rematch, supported: rematchSupported }),
     });
 
     if (message.revision === current.revision) {
       if (message.positionHash !== current.hash) {
-        this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-        return;
+        return this.#repair("position-mismatch", message.seq, generation);
       }
       this.#activeSnapshotRequest = null;
       this.#publish({ phase: "awaiting-ready" });
@@ -1099,10 +1099,7 @@ export class OnlineMatchCoordinator {
       return;
     }
 
-    if (!snapshotSupported) {
-      this.#lock("repair-required", "recovery-conflict", true, message.seq, generation);
-      return;
-    }
+    if (!snapshotSupported) return this.#repair("recovery-conflict", message.seq, generation);
 
     this.#publish({ phase: "syncing" });
     if (message.revision < current.revision) {
@@ -1110,7 +1107,7 @@ export class OnlineMatchCoordinator {
       return;
     }
 
-    const requestId = this.#createId();
+    const requestId = this.#options.createId();
     this.#activeSnapshotRequest = {
       requestId,
       remoteRevision: message.revision,
@@ -1133,8 +1130,7 @@ export class OnlineMatchCoordinator {
     generation: number,
   ): Promise<void> {
     if (this.#snapshot.phase !== "awaiting-ready" && this.#snapshot.phase !== "playable") {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
@@ -1143,8 +1139,7 @@ export class OnlineMatchCoordinator {
       message.revision !== current.revision ||
       message.positionHash !== current.hash
     ) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
+      return this.#repair("position-mismatch", message.seq, generation);
     }
     this.#publish({
       remoteReady: true,
@@ -1162,112 +1157,111 @@ export class OnlineMatchCoordinator {
   }
 
   async #handleRemoteCommand(message: CommandMessageV1, generation: number): Promise<void> {
-    const cached = this.#receipts.get(message.commandId);
-    if (cached) {
-      this.#replayCachedReceipt(message, generation);
-      return;
+    if (this.#receipts.has(message.commandId)) {
+      return this.#replayReceipt(
+        message.commandId,
+        message.seq,
+        commandSignature(message),
+        generation,
+        false,
+      );
     }
     if (
       (this.#snapshot.phase !== "playable" &&
         !this.#isHiddenLifecyclePause() &&
         this.#localResign === null) ||
       this.#snapshot.phase === "revalidating" ||
-      !this.#canSend()
+      !this.#transportAvailable
     ) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
-    const remoteSide = oppositeSide(this.#identity.localSide);
+    const remoteSide = oppositeSide(this.#options.identity.localSide);
     const before = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
     if (message.actorSide !== remoteSide || before.game.sideToMove !== remoteSide) {
-      this.#lock("repair-required", "invalid-command", true, message.seq, generation);
-      return;
+      return this.#repair("invalid-command", message.seq, generation);
     }
     if (message.expectedRevision !== before.revision || message.beforeHash !== before.hash) {
-      const code =
-        message.expectedRevision !== before.revision ? "stale-revision" : "position-mismatch";
-      this.#lock("repair-required", code, true, message.seq, generation);
-      return;
+      return this.#repair(
+        message.expectedRevision !== before.revision ? "stale-revision" : "position-mismatch",
+        message.seq,
+        generation,
+      );
     }
 
-    const command: MoveCommand = {
-      type: "move",
-      expectedRevision: message.expectedRevision,
-      from: message.command.from,
-      to: message.command.to,
-    };
-    const preview = dispatch(before.game, command);
-    if (preview.error) {
-      this.#lock("repair-required", "invalid-command", true, message.seq, generation);
-      return;
-    }
-    const previewHash = (await this.#fingerprint(preview.state)).hash;
-    if (!this.#isCurrent(generation)) return;
-    if (message.afterRevision !== preview.state.revision || message.afterHash !== previewHash) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
-    }
+    const committed = await this.#commitAndVerify(
+      before,
+      {
+        type: "move",
+        expectedRevision: message.expectedRevision,
+        from: message.command.from,
+        to: message.command.to,
+      },
+      {
+        origin: "remote",
+        actorSide: message.actorSide,
+        commandId: message.commandId,
+        senderPeerId: message.senderPeerId,
+        messageSeq: message.seq,
+      },
+      generation,
+      {
+        expectedAfter: { revision: message.afterRevision, hash: message.afterHash },
+        lockOnPreviewError: true,
+        publishOnMismatch: true,
+      },
+    );
+    if (!committed.ok) return;
+    this.#sendAckAndCache(
+      message.commandId,
+      message.seq,
+      committed.actual,
+      commandSignature(message),
+      generation,
+    );
+  }
 
-    const receipt = await this.#commitCommand(command, {
-      origin: "remote",
-      actorSide: message.actorSide,
-      commandId: message.commandId,
-      senderPeerId: message.senderPeerId,
-      messageSeq: message.seq,
-    });
-    if (!this.#isCurrent(generation)) return;
-    if (receipt.status !== "committed") {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
-    }
-    const actual = await this.#fingerprint();
-    if (!this.#isCurrent(generation)) return;
-    if (actual.revision !== message.afterRevision || actual.hash !== message.afterHash) {
-      this.#publishFingerprint(actual);
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
-    }
-    this.#publishFingerprint(actual);
-
+  #sendAckAndCache(
+    commandId: string,
+    ackedSeq: number,
+    actual: GameFingerprint,
+    signature: string,
+    generation: number,
+  ): void {
     const ack = this.#prepareMessage({
       type: "ack",
-      ackedMessageId: message.commandId,
-      ackedSeq: message.seq,
+      ackedMessageId: commandId,
+      ackedSeq,
       status: "applied",
       revision: actual.revision,
       positionHash: actual.hash,
     });
-    if (!ack) {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
+    if (!ack) return this.#fail("internal-error", ackedSeq, generation);
+    this.#receipts.set(commandId, { signature, ackFrame: ack.frame });
+    if (this.#receipts.size > MAX_CACHED_RECEIPTS) {
+      const oldest = this.#receipts.keys().next().value;
+      if (oldest) this.#receipts.delete(oldest);
     }
-    this.#cacheReceipt(message, ack.frame);
     if (this.#transmitAuthoritative(ack, generation)) this.#publishPending();
   }
 
-  #cacheReceipt(message: CommandMessageV1, ackFrame: string): void {
-    this.#receipts.set(message.commandId, {
-      signature: commandSignature(message),
-      ackFrame,
-    });
-    if (this.#receipts.size <= MAX_CACHED_RECEIPTS) return;
-    const oldest = this.#receipts.keys().next().value;
-    if (oldest) this.#receipts.delete(oldest);
+  #replayReceipt(
+    commandId: string,
+    seq: number,
+    signature: string,
+    generation: number,
+    requireCanSend: boolean,
+  ): void {
+    const cached = this.#receipts.get(commandId);
+    if (!cached) return;
+    if (cached.signature !== signature) return this.#repair("protocol-violation", seq, generation);
+    if (requireCanSend && !this.#transportAvailable) return;
+    this.#sendRawFrame(cached.ackFrame, seq, generation);
   }
 
-  #replayCachedReceipt(message: CommandMessageV1, generation: number): void {
-    const cached = this.#receipts.get(message.commandId);
-    if (!cached) return;
-    if (cached.signature !== commandSignature(message)) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
-    }
-    try {
-      const result = this.#send(cached.ackFrame);
-      if (!result.ok) this.#lock("failed", "internal-error", true, message.seq, generation, false);
-    } catch {
-      this.#lock("failed", "internal-error", true, message.seq, generation, false);
+  #clearTimeoutIssue(kind: "ack-timeout" | "pong-timeout", relatedId: string): void {
+    if (this.#snapshot.issue?.kind === kind && this.#snapshot.issue.relatedId === relatedId) {
+      this.#publish({ issue: null });
     }
   }
 
@@ -1282,100 +1276,66 @@ export class OnlineMatchCoordinator {
       message.revision !== pending.afterRevision ||
       message.positionHash !== pending.afterHash
     ) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
     if (current.revision !== pending.afterRevision || current.hash !== pending.afterHash) {
       this.#publishFingerprint(current);
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
+      return this.#repair("position-mismatch", message.seq, generation);
     }
-    if (pending.timer !== null) this.#timers.clearTimeout(pending.timer);
+    this.#clearTimer(pending.timer);
     this.#pendingAcks.delete(pending.messageId);
-    if (
-      this.#snapshot.issue?.kind === "ack-timeout" &&
-      this.#snapshot.issue.relatedId === pending.messageId
-    ) {
-      this.#publish({ issue: null });
-    }
+    this.#clearTimeoutIssue("ack-timeout", pending.messageId);
     this.#publishFingerprint(current);
     this.#publishPending();
   }
 
-  async #handleResign(message: ResignMessageV1, generation: number): Promise<void> {
-    if (message.action === "request") {
-      await this.#handleResignRequest(message, generation);
-    } else {
-      await this.#handleResignCommit(message, generation);
-    }
-  }
-
   async #handleResignRequest(message: ResignRequestMessageV1, generation: number): Promise<void> {
-    if (message.resigningSide !== oppositeSide(this.#identity.localSide)) {
-      this.#lock("repair-required", "invalid-command", true, message.seq, generation);
-      return;
+    const { identity } = this.#options;
+    if (message.resigningSide !== oppositeSide(identity.localSide)) {
+      return this.#repair("invalid-command", message.seq, generation);
     }
     if (this.#processedResignProposals.has(message.proposalId)) return;
     if (
-      !this.#canSend() ||
+      !this.#transportAvailable ||
       (this.#snapshot.phase !== "playable" &&
         this.#snapshot.phase !== "awaiting-ack" &&
         !this.#isHiddenLifecyclePause())
     ) {
-      this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-      return;
+      return this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
     }
     if (this.#localResign) {
-      if (this.#identity.signalingRole === "host") {
-        // When both sides request concurrently, the host's proposal wins.
-        return;
-      }
+      if (identity.signalingRole === "host") return;
       this.#clearLocalResign();
     }
     const before = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
     if (before.game.status.kind !== "playing" || message.knownRevision > before.revision) {
-      this.#rejectWithoutMutation("stale-revision", message.seq, generation);
-      return;
+      return this.#rejectWithoutMutation("stale-revision", message.seq, generation);
     }
     const known = await this.#fingerprintAtRevision(before.game, message.knownRevision);
     if (!this.#isCurrent(generation)) return;
     if (!known || known.hash !== message.knownHash) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
+      return this.#repair("position-mismatch", message.seq, generation);
     }
-    const commandId = this.#createId();
-    const command: GameCommand = {
-      type: "resign",
-      side: message.resigningSide,
-      expectedRevision: before.revision,
-    };
-    const preview = dispatch(before.game, command);
-    if (preview.error) {
-      this.#lock("repair-required", "invalid-command", true, message.seq, generation);
-      return;
-    }
-    const expected = await this.#fingerprint(preview.state);
-    const receipt = await this.#commitCommand(command, {
-      origin: "remote",
-      actorSide: message.resigningSide,
-      commandId,
-      senderPeerId: message.senderPeerId,
-      messageSeq: message.seq,
-    });
-    if (!this.#isCurrent(generation)) return;
-    if (receipt.status !== "committed") {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
-    }
-    const actual = await this.#fingerprint();
-    if (actual.revision !== expected.revision || actual.hash !== expected.hash) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
-    }
-    this.#publishFingerprint(actual);
+
+    const commandId = this.#options.createId();
+    const committed = await this.#commitAndVerify(
+      before,
+      { type: "resign", side: message.resigningSide, expectedRevision: before.revision },
+      {
+        origin: "remote",
+        actorSide: message.resigningSide,
+        commandId,
+        senderPeerId: message.senderPeerId,
+        messageSeq: message.seq,
+      },
+      generation,
+      { lockOnPreviewError: true, publishOnMismatch: false },
+    );
+    if (!committed.ok) return;
+
     const prepared = this.#prepareMessage({
       type: "resign",
       action: "commit",
@@ -1384,13 +1344,10 @@ export class OnlineMatchCoordinator {
       resigningSide: message.resigningSide,
       expectedRevision: before.revision,
       beforeHash: before.hash,
-      afterRevision: actual.revision,
-      afterHash: actual.hash,
+      afterRevision: committed.actual.revision,
+      afterHash: committed.actual.hash,
     });
-    if (!prepared) {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
-    }
+    if (!prepared) return this.#fail("internal-error", message.seq, generation);
     this.#processedResignProposals.add(message.proposalId);
     this.#addAckExpectation(
       {
@@ -1398,8 +1355,8 @@ export class OnlineMatchCoordinator {
         messageId: commandId,
         messageSeq: prepared.message.seq,
         expectedRevision: before.revision,
-        afterRevision: actual.revision,
-        afterHash: actual.hash,
+        afterRevision: committed.actual.revision,
+        afterHash: committed.actual.hash,
         proposalId: message.proposalId,
         resigningSide: message.resigningSide,
         timer: null,
@@ -1412,17 +1369,21 @@ export class OnlineMatchCoordinator {
 
   async #handleResignCommit(message: ResignCommitMessageV1, generation: number): Promise<void> {
     if (this.#receipts.has(message.commandId)) {
-      this.#replayCachedResignReceipt(message, generation);
-      return;
+      return this.#replayReceipt(
+        message.commandId,
+        message.seq,
+        resignSignature(message),
+        generation,
+        true,
+      );
     }
     const proposal = this.#localResign;
     if (
       !proposal ||
       proposal.proposalId !== message.proposalId ||
-      message.resigningSide !== this.#identity.localSide
+      message.resigningSide !== this.#options.identity.localSide
     ) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
     const before = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
@@ -1431,89 +1392,42 @@ export class OnlineMatchCoordinator {
       message.expectedRevision !== before.revision ||
       message.beforeHash !== before.hash
     ) {
-      this.#lock(
-        "repair-required",
+      return this.#repair(
         message.expectedRevision !== before.revision ? "stale-revision" : "position-mismatch",
-        true,
         message.seq,
         generation,
       );
-      return;
     }
-    const command: GameCommand = {
-      type: "resign",
-      side: message.resigningSide,
-      expectedRevision: message.expectedRevision,
-    };
-    const preview = dispatch(before.game, command);
-    if (preview.error) {
-      this.#lock("repair-required", "invalid-command", true, message.seq, generation);
-      return;
-    }
-    const expected = await this.#fingerprint(preview.state);
-    if (message.afterRevision !== expected.revision || message.afterHash !== expected.hash) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
-    }
-    const receipt = await this.#commitCommand(command, {
-      origin: "remote",
-      actorSide: message.resigningSide,
-      commandId: message.commandId,
-      senderPeerId: message.senderPeerId,
-      messageSeq: message.seq,
-    });
-    if (!this.#isCurrent(generation)) return;
-    if (receipt.status !== "committed") {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
-    }
-    const actual = await this.#fingerprint();
-    if (actual.revision !== message.afterRevision || actual.hash !== message.afterHash) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
-    }
-    this.#clearLocalResign();
-    if (
-      this.#snapshot.issue?.kind === "ack-timeout" &&
-      this.#snapshot.issue.relatedId === message.proposalId
-    ) {
-      this.#publish({ issue: null });
-    }
-    this.#processedResignProposals.add(message.proposalId);
-    this.#publishFingerprint(actual);
-    const ack = this.#prepareMessage({
-      type: "ack",
-      ackedMessageId: message.commandId,
-      ackedSeq: message.seq,
-      status: "applied",
-      revision: actual.revision,
-      positionHash: actual.hash,
-    });
-    if (!ack) {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
-    }
-    this.#receipts.set(message.commandId, {
-      signature: resignSignature(message),
-      ackFrame: ack.frame,
-    });
-    if (this.#transmitAuthoritative(ack, generation)) this.#publishPending();
-  }
 
-  #replayCachedResignReceipt(message: ResignCommitMessageV1, generation: number): void {
-    const cached = this.#receipts.get(message.commandId);
-    if (!cached) return;
-    if (cached.signature !== resignSignature(message)) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
-    }
-    if (!this.#canSend()) return;
-    try {
-      const result = this.#send(cached.ackFrame);
-      if (!result.ok) this.#lock("failed", "internal-error", true, message.seq, generation, false);
-    } catch {
-      this.#lock("failed", "internal-error", true, message.seq, generation, false);
-    }
+    const committed = await this.#commitAndVerify(
+      before,
+      { type: "resign", side: message.resigningSide, expectedRevision: message.expectedRevision },
+      {
+        origin: "remote",
+        actorSide: message.resigningSide,
+        commandId: message.commandId,
+        senderPeerId: message.senderPeerId,
+        messageSeq: message.seq,
+      },
+      generation,
+      {
+        expectedAfter: { revision: message.afterRevision, hash: message.afterHash },
+        lockOnPreviewError: true,
+        publishOnMismatch: false,
+      },
+    );
+    if (!committed.ok) return;
+
+    this.#clearLocalResign();
+    this.#clearTimeoutIssue("ack-timeout", message.proposalId);
+    this.#processedResignProposals.add(message.proposalId);
+    this.#sendAckAndCache(
+      message.commandId,
+      message.seq,
+      committed.actual,
+      resignSignature(message),
+      generation,
+    );
   }
 
   async #handleSnapshotRequest(
@@ -1527,14 +1441,12 @@ export class OnlineMatchCoordinator {
       message.knownRevision !== this.#remoteHello.revision ||
       message.knownHash !== this.#remoteHello.hash
     ) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
     if (current.revision <= message.knownRevision) {
-      this.#lock("repair-required", "recovery-conflict", true, message.seq, generation);
-      return;
+      return this.#repair("recovery-conflict", message.seq, generation);
     }
     this.#publishFingerprint(current);
     const sent = this.#sendPayload(
@@ -1559,28 +1471,25 @@ export class OnlineMatchCoordinator {
       message.revision !== request.remoteRevision ||
       message.positionHash !== request.remoteHash
     ) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
-    const local = this.#getGame();
-    const validated = await validateSnapshotForFastForwardV1(local, message, this.#digest);
+    const validated = await validateSnapshotForFastForwardV1(
+      this.#options.getGame(),
+      message,
+      this.#options.digest,
+    );
     if (!this.#isCurrent(generation)) return;
     if (!validated.ok || validated.status !== "fast-forward") {
-      this.#lock("repair-required", "recovery-conflict", true, message.seq, generation);
-      return;
+      return this.#repair("recovery-conflict", message.seq, generation);
     }
-    const installed = await this.#installRecoveredGame(validated.game);
+    const installed = await this.#options.installRecoveredGame(validated.game);
     if (!this.#isCurrent(generation)) return;
-    if (!installed) {
-      this.#lock("failed", "internal-error", true, message.seq, generation);
-      return;
-    }
+    if (!installed) return this.#fail("internal-error", message.seq, generation);
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
     if (current.revision !== message.revision || current.hash !== message.positionHash) {
       this.#publishFingerprint(current);
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
+      return this.#repair("position-mismatch", message.seq, generation);
     }
 
     this.#activeSnapshotRequest = null;
@@ -1614,10 +1523,9 @@ export class OnlineMatchCoordinator {
       message.revision !== advertised.revision ||
       message.positionHash !== advertised.hash
     ) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
+      return this.#repair("position-mismatch", message.seq, generation);
     }
-    if (!this.#canSend()) return;
+    if (!this.#transportAvailable) return;
     this.#sendPayload(
       {
         type: "pong",
@@ -1642,8 +1550,7 @@ export class OnlineMatchCoordinator {
       message.revision !== outstanding.revision ||
       message.positionHash !== outstanding.hash
     ) {
-      this.#lock("repair-required", "protocol-violation", true, message.seq, generation);
-      return;
+      return this.#repair("protocol-violation", message.seq, generation);
     }
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
@@ -1652,10 +1559,9 @@ export class OnlineMatchCoordinator {
       outstanding.purpose === "revalidation" &&
       (current.revision !== outstanding.revision || current.hash !== outstanding.hash)
     ) {
-      this.#lock("repair-required", "position-mismatch", true, message.seq, generation);
-      return;
+      return this.#repair("position-mismatch", message.seq, generation);
     }
-    if (outstanding.timer !== null) this.#timers.clearTimeout(outstanding.timer);
+    this.#clearTimer(outstanding.timer);
     this.#outstandingPing = null;
     this.#publishControl();
     if (this.#snapshot.issue?.kind === "pong-timeout" || this.#snapshot.phase === "revalidating") {
@@ -1666,49 +1572,47 @@ export class OnlineMatchCoordinator {
     this.#refreshHeartbeat();
   }
 
+  #armStallTimer(
+    task: TimedTask,
+    timeoutMs: number,
+    generation: number,
+    isActive: () => boolean,
+    kind: "ack-timeout" | "pong-timeout",
+    relatedId: string,
+  ): void {
+    task.timer = this.#options.timers.setTimeout(() => {
+      void this.#enqueueVoid(async (currentGeneration) => {
+        if (currentGeneration !== generation || !isActive()) return;
+        task.timer = null;
+        task.timedOut = true;
+        this.#publish({ phase: "stalled", issue: Object.freeze({ kind, relatedId }) });
+      });
+    }, timeoutMs);
+  }
+
+  #armAckTimer(
+    task: TimedTask,
+    generation: number,
+    isActive: () => boolean,
+    relatedId: string,
+  ): void {
+    if (!this.#canInteract() || task.timer !== null) return;
+    this.#armStallTimer(task, this.#ackTimeoutMs, generation, isActive, "ack-timeout", relatedId);
+  }
+
   #addAckExpectation(expectation: AckExpectation, generation: number): void {
     this.#pendingAcks.set(expectation.messageId, expectation);
-    this.#scheduleAckTimeout(expectation, generation);
+    this.#armAckTimer(
+      expectation,
+      generation,
+      () => this.#pendingAcks.get(expectation.messageId) === expectation,
+      expectation.messageId,
+    );
     this.#publishPending();
   }
 
-  #scheduleAckTimeout(expectation: AckExpectation, generation: number): void {
-    if (!this.#canInteract() || expectation.timer !== null) return;
-    expectation.timer = this.#timers.setTimeout(() => {
-      void this.#enqueueVoid(async (currentGeneration) => {
-        if (
-          currentGeneration !== generation ||
-          this.#pendingAcks.get(expectation.messageId) !== expectation
-        )
-          return;
-        expectation.timer = null;
-        expectation.timedOut = true;
-        this.#publish({
-          phase: "stalled",
-          issue: Object.freeze({ kind: "ack-timeout", relatedId: expectation.messageId }),
-        });
-      });
-    }, this.#ackTimeoutMs);
-  }
-
-  #scheduleResignRequestTimeout(proposal: LocalResignProposal, generation: number): void {
-    if (!this.#canInteract() || proposal.timer !== null) return;
-    proposal.timer = this.#timers.setTimeout(() => {
-      void this.#enqueueVoid(async (currentGeneration) => {
-        if (currentGeneration !== generation || this.#localResign !== proposal) return;
-        proposal.timer = null;
-        proposal.timedOut = true;
-        this.#publish({
-          phase: "stalled",
-          issue: Object.freeze({ kind: "ack-timeout", relatedId: proposal.proposalId }),
-        });
-      });
-    }, this.#ackTimeoutMs);
-  }
-
   #clearLocalResign(): void {
-    const proposal = this.#localResign;
-    if (proposal?.timer != null) this.#timers.clearTimeout(proposal.timer);
+    this.#clearTimer(this.#localResign?.timer);
     this.#localResign = null;
   }
 
@@ -1716,31 +1620,33 @@ export class OnlineMatchCoordinator {
     if (!this.#canInteract()) return;
     for (const expectation of this.#pendingAcks.values()) {
       expectation.timedOut = false;
-      this.#scheduleAckTimeout(expectation, generation);
+      this.#armAckTimer(
+        expectation,
+        generation,
+        () => this.#pendingAcks.get(expectation.messageId) === expectation,
+        expectation.messageId,
+      );
     }
-    if (this.#localResign) {
-      this.#localResign.timedOut = false;
-      this.#scheduleResignRequestTimeout(this.#localResign, generation);
+    const resign = this.#localResign;
+    if (resign) {
+      resign.timedOut = false;
+      this.#armAckTimer(resign, generation, () => this.#localResign === resign, resign.proposalId);
     }
   }
 
   #refreshHeartbeat(): void {
-    if (this.#heartbeatTimer !== null) {
-      this.#timers.clearTimeout(this.#heartbeatTimer);
-      this.#heartbeatTimer = null;
-    }
+    this.#heartbeatTimer = this.#clearTimer(this.#heartbeatTimer);
     if (
       !this.#canInteract() ||
       !this.#snapshot.localReady ||
       !this.#snapshot.remoteReady ||
       this.#outstandingPing ||
-      this.#snapshot.phase === "failed" ||
-      this.#snapshot.phase === "repair-required" ||
-      this.#snapshot.phase === "disposed"
-    )
+      this.#hasStickyPhase()
+    ) {
       return;
+    }
     const generation = this.#generation;
-    this.#heartbeatTimer = this.#timers.setTimeout(() => {
+    this.#heartbeatTimer = this.#options.timers.setTimeout(() => {
       this.#heartbeatTimer = null;
       void this.#enqueueVoid(async (currentGeneration) => {
         if (currentGeneration === generation) await this.#sendHeartbeat(currentGeneration);
@@ -1752,20 +1658,17 @@ export class OnlineMatchCoordinator {
     if (!this.#canInteract() || this.#outstandingPing) return;
     const current = await this.#fingerprint();
     if (!this.#isCurrent(generation)) return;
-    const nonce = this.#createId();
+    const nonce = this.#options.createId();
     const purpose: OnlineLivenessPurposeV1 =
       this.#snapshot.phase === "revalidating" ? "revalidation" : "heartbeat";
-    const sent = this.#sendPayload(
-      {
-        type: "ping",
-        nonce,
-        purpose,
-        revision: current.revision,
-        positionHash: current.hash,
-      },
-      generation,
-    );
-    if (!sent) return;
+    if (
+      !this.#sendPayload(
+        { type: "ping", nonce, purpose, revision: current.revision, positionHash: current.hash },
+        generation,
+      )
+    ) {
+      return;
+    }
     const outstanding: OutstandingPing = {
       nonce,
       purpose,
@@ -1776,17 +1679,21 @@ export class OnlineMatchCoordinator {
     };
     this.#outstandingPing = outstanding;
     this.#publishControl();
-    outstanding.timer = this.#timers.setTimeout(() => {
-      void this.#enqueueVoid(async (currentGeneration) => {
-        if (currentGeneration !== generation || this.#outstandingPing !== outstanding) return;
-        outstanding.timer = null;
-        outstanding.timedOut = true;
-        this.#publish({
-          phase: "stalled",
-          issue: Object.freeze({ kind: "pong-timeout", relatedId: nonce }),
-        });
-      });
-    }, this.#pongTimeoutMs);
+    this.#armStallTimer(
+      outstanding,
+      this.#pongTimeoutMs,
+      generation,
+      () => this.#outstandingPing === outstanding,
+      "pong-timeout",
+      nonce,
+    );
+  }
+
+  #clearPendingTimers(): void {
+    for (const expectation of this.#pendingAcks.values()) {
+      expectation.timer = this.#clearTimer(expectation.timer);
+    }
+    if (this.#localResign) this.#localResign.timer = this.#clearTimer(this.#localResign.timer);
   }
 
   #pauseForLifecycle(kind: "transport-unavailable" | "hidden"): void {
@@ -1795,17 +1702,8 @@ export class OnlineMatchCoordinator {
       this.#resumePhase = this.#snapshot.phase;
     }
     this.#clearLivenessTimers(false);
-    for (const expectation of this.#pendingAcks.values()) {
-      if (expectation.timer !== null) this.#timers.clearTimeout(expectation.timer);
-      expectation.timer = null;
-    }
-    const proposal = this.#localResign;
-    if (proposal?.timer != null) this.#timers.clearTimeout(proposal.timer);
-    if (proposal) proposal.timer = null;
-    this.#publish({
-      phase: "stalled",
-      issue: Object.freeze({ kind, relatedId: null }),
-    });
+    this.#clearPendingTimers();
+    this.#publish({ phase: "stalled", issue: Object.freeze({ kind, relatedId: null }) });
   }
 
   #resumeAfterLifecycle(): Promise<void> {
@@ -1819,10 +1717,7 @@ export class OnlineMatchCoordinator {
       }
       if (!this.#flushAuthoritativeOutbox(generation)) return;
       this.#publish({ phase: "revalidating", issue: null });
-      const outstanding = this.#outstandingPing;
-      if (outstanding?.timer != null) {
-        this.#timers.clearTimeout(outstanding.timer);
-      }
+      this.#clearTimer(this.#outstandingPing?.timer);
       this.#outstandingPing = null;
       this.#publishControl();
       await this.#sendHeartbeat(generation);
@@ -1830,34 +1725,26 @@ export class OnlineMatchCoordinator {
   }
 
   #clearLivenessTimers(clearOutstanding: boolean): void {
-    if (this.#heartbeatTimer !== null) this.#timers.clearTimeout(this.#heartbeatTimer);
-    this.#heartbeatTimer = null;
-    const outstanding = this.#outstandingPing;
-    if (outstanding?.timer != null) this.#timers.clearTimeout(outstanding.timer);
-    if (outstanding) outstanding.timer = null;
+    this.#heartbeatTimer = this.#clearTimer(this.#heartbeatTimer);
+    if (this.#outstandingPing) {
+      this.#outstandingPing.timer = this.#clearTimer(this.#outstandingPing.timer);
+    }
     if (clearOutstanding) this.#outstandingPing = null;
     this.#publishControl();
   }
 
   #clearAllTimers(): void {
     this.#clearLivenessTimers(true);
-    for (const expectation of this.#pendingAcks.values()) {
-      if (expectation.timer !== null) this.#timers.clearTimeout(expectation.timer);
-      expectation.timer = null;
-    }
-    const proposal = this.#localResign;
-    if (proposal?.timer != null) this.#timers.clearTimeout(proposal.timer);
-    if (proposal) proposal.timer = null;
+    this.#clearPendingTimers();
   }
 
   async #handleRematch(message: RematchMessageV1, generation: number): Promise<void> {
     if (!this.#canUseRematch() || !this.#matchesExpectedRematch(message)) {
-      this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-      return;
+      return this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
     }
-    const incoming = this.#proposalFromMessage(message, "remote");
+    const incoming = this.#buildRematchProposal(message, "remote");
+    const active = this.#activeRematch;
     if (message.action === "request") {
-      const active = this.#activeRematch;
       if (active) {
         if (active.proposalId === incoming.proposalId) {
           if (!this.#sameRematchProposal(active, incoming)) {
@@ -1867,65 +1754,49 @@ export class OnlineMatchCoordinator {
         }
         if (active.ownerRole === "host") return;
         if (incoming.ownerRole !== "host") {
-          this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-          return;
+          return this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
         }
       }
       this.#activeRematch = incoming;
       this.#publishRematch("received", incoming, null);
       return;
     }
-    const active = this.#activeRematch;
+    const expectedOwner = message.action === "cancel" ? "remote" : "local";
     if (
       !active ||
       active.proposalId !== message.proposalId ||
-      !this.#sameRematchProposal(active, incoming)
+      !this.#sameRematchProposal(active, incoming) ||
+      active.owner !== expectedOwner
     ) {
-      this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-      return;
+      return this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
     }
-    if (message.action === "accept") {
-      if (active.owner !== "local") {
-        this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-        return;
-      }
-      this.#publishRematch("agreed", active, active);
-      return;
-    }
-    if (message.action === "decline") {
-      if (active.owner !== "local") {
-        this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-        return;
-      }
-      this.#activeRematch = null;
-      this.#publishRematch("declined", null, null);
-      return;
-    }
-    if (active.owner !== "remote") {
-      this.#rejectWithoutMutation("protocol-violation", message.seq, generation);
-      return;
-    }
+    if (message.action === "accept") return this.#publishRematch("agreed", active, active);
     this.#activeRematch = null;
-    this.#publishRematch("cancelled", null, null);
+    this.#publishRematch(message.action === "decline" ? "declined" : "cancelled", null, null);
   }
 
-  #respondToRematch(action: "accept" | "decline"): Promise<OnlineCoordinatorActionResult> {
+  #respondToRematch(
+    action: "accept" | "decline" | "cancel",
+    requiredOwner: "local" | "remote",
+    nextStatus: "agreed" | "declined" | "cancelled",
+    clearOnSuccess: boolean,
+  ): Promise<OnlineCoordinatorActionResult> {
     return this.#enqueueAction(async (generation) => {
       const proposal = this.#activeRematch;
       if (
         !this.#canUseRematch() ||
         !proposal ||
-        proposal.owner !== "remote" ||
+        proposal.owner !== requiredOwner ||
         !this.#canInteract()
       ) {
         return actionFailure("invalid-phase");
       }
       if (!this.#sendRematch(action, proposal, generation)) return actionFailure("send-failed");
-      if (action === "accept") {
-        this.#publishRematch("agreed", proposal, proposal);
-      } else {
+      if (clearOnSuccess) {
         this.#activeRematch = null;
-        this.#publishRematch("declined", null, null);
+        this.#publishRematch(nextStatus, null, null);
+      } else {
+        this.#publishRematch(nextStatus, proposal, proposal);
       }
       return { ok: true };
     });
@@ -1935,94 +1806,49 @@ export class OnlineMatchCoordinator {
     return (
       this.#snapshot.phase === "terminal" &&
       this.#remoteHello?.rematchSupported === true &&
-      this.#getGame().status.kind === "ended"
+      this.#options.getGame().status.kind === "ended"
     );
   }
 
   #currentHostSide(): Side {
-    return this.#identity.signalingRole === "host"
-      ? this.#identity.localSide
-      : oppositeSide(this.#identity.localSide);
+    const { identity } = this.#options;
+    return identity.signalingRole === "host"
+      ? identity.localSide
+      : oppositeSide(identity.localSide);
   }
 
-  #createRematchProposal(
-    current: GameFingerprint,
-    owner: "local" | "remote",
-  ): ActiveRematchProposal {
+  #buildRematchProposal(fields: RematchCore, owner: "local" | "remote"): ActiveRematchProposal {
+    const { signalingRole } = this.#options.identity;
     return Object.freeze({
-      proposalId: this.#createId(),
-      nextMatchId: this.#createId(),
-      nextRematchIndex: (this.#identity.rematchIndex ?? 0) + 1,
-      hostSide: oppositeSide(this.#currentHostSide()),
-      terminalRevision: current.revision,
-      terminalHash: current.hash,
+      ...pickRematchCore(fields),
       owner,
-      ownerRole:
-        owner === "local"
-          ? this.#identity.signalingRole
-          : oppositeRole(this.#identity.signalingRole),
-    });
-  }
-
-  #proposalFromMessage(
-    message: RematchMessageV1,
-    owner: "local" | "remote",
-  ): ActiveRematchProposal {
-    return Object.freeze({
-      proposalId: message.proposalId,
-      nextMatchId: message.nextMatchId,
-      nextRematchIndex: message.nextRematchIndex,
-      hostSide: message.hostSide,
-      terminalRevision: message.terminalRevision,
-      terminalHash: message.terminalHash,
-      owner,
-      ownerRole:
-        owner === "local"
-          ? this.#identity.signalingRole
-          : oppositeRole(this.#identity.signalingRole),
+      ownerRole: owner === "local" ? signalingRole : oppositeRole(signalingRole),
     });
   }
 
   #matchesExpectedRematch(message: RematchMessageV1): boolean {
+    const { identity } = this.#options;
     return (
-      message.nextRematchIndex === (this.#identity.rematchIndex ?? 0) + 1 &&
-      message.nextMatchId !== this.#identity.matchId &&
+      message.nextRematchIndex === (identity.rematchIndex ?? 0) + 1 &&
+      message.nextMatchId !== identity.matchId &&
       message.hostSide === oppositeSide(this.#currentHostSide()) &&
       message.terminalRevision === this.#snapshot.revision &&
       message.terminalHash === this.#snapshot.hash
     );
   }
 
-  #sameRematchProposal(left: OnlineRematchProposal, right: OnlineRematchProposal): boolean {
-    return (
-      left.proposalId === right.proposalId &&
-      left.nextMatchId === right.nextMatchId &&
-      left.nextRematchIndex === right.nextRematchIndex &&
-      left.hostSide === right.hostSide &&
-      left.terminalRevision === right.terminalRevision &&
-      left.terminalHash === right.terminalHash
-    );
+  #sameRematchProposal(left: RematchCore, right: RematchCore): boolean {
+    return REMATCH_KEYS.every((key) => left[key] === right[key]);
   }
 
   #sendRematch(
     action: RematchMessageV1["action"],
-    proposal: OnlineRematchProposal,
+    proposal: RematchCore,
     generation: number,
   ): boolean {
     return (
-      this.#sendPayload(
-        {
-          type: "rematch",
-          action,
-          proposalId: proposal.proposalId,
-          nextMatchId: proposal.nextMatchId,
-          nextRematchIndex: proposal.nextRematchIndex,
-          hostSide: proposal.hostSide,
-          terminalRevision: proposal.terminalRevision,
-          terminalHash: proposal.terminalHash,
-        },
-        generation,
-      ) !== null
+      this.#sendPayload({ type: "rematch", action, ...pickRematchCore(proposal) }, generation) !==
+      null
     );
   }
 

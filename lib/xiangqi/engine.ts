@@ -21,32 +21,28 @@ const FILE_COUNT = 9;
 const RANK_COUNT = 10;
 const BOARD_SIZE = FILE_COUNT * RANK_COUNT;
 
-const ORTHOGONAL_DIRECTIONS = [
-  { file: 0, rank: 1 },
-  { file: 1, rank: 0 },
-  { file: 0, rank: -1 },
-  { file: -1, rank: 0 },
+const ORTHO = [
+  [0, 1],
+  [1, 0],
+  [0, -1],
+  [-1, 0],
 ] as const;
 
-const POSITION_CODES: Record<Side, Record<Role, string>> = {
-  red: {
-    general: "rG",
-    advisor: "rA",
-    elephant: "rE",
-    chariot: "rR",
-    horse: "rH",
-    cannon: "rC",
-    soldier: "rS",
-  },
-  black: {
-    general: "bG",
-    advisor: "bA",
-    elephant: "bE",
-    chariot: "bR",
-    horse: "bH",
-    cannon: "bC",
-    soldier: "bS",
-  },
+const DIAG = [
+  [-1, -1],
+  [-1, 1],
+  [1, -1],
+  [1, 1],
+] as const;
+
+const ROLE_CODE: Record<Role, string> = {
+  general: "G",
+  advisor: "A",
+  elephant: "E",
+  chariot: "R",
+  horse: "H",
+  cannon: "C",
+  soldier: "S",
 };
 
 const ROLE_LABELS: Record<Side, Record<Role, string>> = {
@@ -70,6 +66,15 @@ const ROLE_LABELS: Record<Side, Record<Role, string>> = {
   },
 };
 
+const inBounds = (f: number, r: number): boolean =>
+  f >= 0 && f < FILE_COUNT && r >= 0 && r < RANK_COUNT;
+const otherSide = (side: Side): Side => (side === "red" ? "black" : "red");
+const cloneSquare = (square: Square): Square => ({ file: square.file, rank: square.rank });
+const insidePalace = (side: Side, f: number, r: number): boolean =>
+  f >= 3 && f <= 5 && (side === "red" ? r >= 0 && r <= 2 : r >= 7 && r <= 9);
+const crossedRiver = (side: Side, rank: number): boolean =>
+  side === "red" ? rank >= 5 : rank <= 4;
+
 export function boardIndex(square: Square): number {
   return square.rank * FILE_COUNT + square.file;
 }
@@ -78,38 +83,16 @@ export function isSquare(square: Square): boolean {
   return (
     Number.isInteger(square.file) &&
     Number.isInteger(square.rank) &&
-    square.file >= 0 &&
-    square.file < FILE_COUNT &&
-    square.rank >= 0 &&
-    square.rank < RANK_COUNT
+    inBounds(square.file, square.rank)
   );
 }
 
-function sameSquare(left: Square, right: Square): boolean {
-  return left.file === right.file && left.rank === right.rank;
-}
-
-function otherSide(side: Side): Side {
-  return side === "red" ? "black" : "red";
-}
-
-function cloneSquare(square: Square): Square {
-  return { file: square.file, rank: square.rank };
-}
-
 function pieceAt(board: Board, square: Square): Piece | null {
-  if (!isSquare(square)) {
-    return null;
-  }
-  return board[boardIndex(square)] ?? null;
+  return isSquare(square) ? (board[boardIndex(square)] ?? null) : null;
 }
 
 export function getPieceAt(state: Pick<GameState, "board">, square: Square): Piece | null {
   return pieceAt(state.board, square);
-}
-
-function createPiece(id: string, side: Side, role: Role, file: number, rank: number): Piece {
-  return { id, side, role, square: { file, rank } };
 }
 
 function createInitialBoard(): Board {
@@ -130,26 +113,26 @@ function createInitialBoard(): Board {
     const homeRank = side === "red" ? 0 : 9;
     const cannonRank = side === "red" ? 2 : 7;
     const soldierRank = side === "red" ? 3 : 6;
-    const roleCounts: Partial<Record<Role, number>> = {};
+    const counts: Partial<Record<Role, number>> = {};
+
+    const put = (role: Role, ordinal: number, file: number, rank: number) => {
+      board[rank * FILE_COUNT + file] = {
+        id: `${side}:${role}:${ordinal}`,
+        side,
+        role,
+        square: { file, rank },
+      };
+    };
 
     for (const [file, role] of backRank.entries()) {
-      const ordinal = roleCounts[role] ?? 0;
-      roleCounts[role] = ordinal + 1;
-      const piece = createPiece(`${side}:${role}:${ordinal}`, side, role, file, homeRank);
-      board[boardIndex(piece.square)] = piece;
+      const ordinal = counts[role] ?? 0;
+      counts[role] = ordinal + 1;
+      put(role, ordinal, file, homeRank);
     }
-
-    for (const [ordinal, file] of [1, 7].entries()) {
-      const piece = createPiece(`${side}:cannon:${ordinal}`, side, "cannon", file, cannonRank);
-      board[boardIndex(piece.square)] = piece;
-    }
-
-    for (const [ordinal, file] of [0, 2, 4, 6, 8].entries()) {
-      const piece = createPiece(`${side}:soldier:${ordinal}`, side, "soldier", file, soldierRank);
-      board[boardIndex(piece.square)] = piece;
-    }
+    for (const [ordinal, file] of [1, 7].entries()) put("cannon", ordinal, file, cannonRank);
+    for (const [ordinal, file] of [0, 2, 4, 6, 8].entries())
+      put("soldier", ordinal, file, soldierRank);
   }
-
   return board;
 }
 
@@ -157,22 +140,16 @@ export function getPositionKey(
   state: Pick<GameState, "board" | "sideToMove" | "rulesetId">,
 ): string {
   const cells = new Array<string>(BOARD_SIZE);
-  for (let index = 0; index < BOARD_SIZE; index += 1) {
-    const piece = state.board[index];
-    cells[index] = piece ? POSITION_CODES[piece.side][piece.role] : "--";
+  for (let i = 0; i < BOARD_SIZE; i += 1) {
+    const piece = state.board[i];
+    cells[i] = piece ? `${piece.side === "red" ? "r" : "b"}${ROLE_CODE[piece.role]}` : "--";
   }
   return `${state.rulesetId}|${state.sideToMove}|${cells.join(".")}`;
 }
 
 export function createInitialGame(): GameState {
   const board = createInitialBoard();
-  const partial = {
-    board,
-    sideToMove: "red" as const,
-    rulesetId: POPULAR_RULESET_ID,
-  };
-  const initialKey = getPositionKey(partial);
-
+  const initialKey = getPositionKey({ board, sideToMove: "red", rulesetId: POPULAR_RULESET_ID });
   return {
     schemaVersion: XIANGQI_SCHEMA_VERSION,
     rulesetId: POPULAR_RULESET_ID,
@@ -189,268 +166,89 @@ export function createInitialGame(): GameState {
   };
 }
 
-function isInsidePalace(side: Side, square: Square): boolean {
-  if (square.file < 3 || square.file > 5) {
-    return false;
-  }
-  return side === "red"
-    ? square.rank >= 0 && square.rank <= 2
-    : square.rank >= 7 && square.rank <= 9;
-}
-
-function crossedRiver(side: Side, rank: number): boolean {
-  return side === "red" ? rank >= 5 : rank <= 4;
-}
-
-function canLand(board: Board, piece: Piece, square: Square): boolean {
-  if (!isSquare(square)) {
-    return false;
-  }
-  const occupant = pieceAt(board, square);
-  return !occupant || (occupant.side !== piece.side && occupant.role !== "general");
-}
-
-function pushIfLandable(moves: Square[], board: Board, piece: Piece, square: Square): void {
-  if (canLand(board, piece, square)) {
-    moves.push(square);
-  }
-}
-
-function rayMoves(board: Board, piece: Piece, cannon: boolean): Square[] {
-  const moves: Square[] = [];
-  for (const direction of ORTHOGONAL_DIRECTIONS) {
-    let screened = false;
-    for (let distance = 1; distance < RANK_COUNT; distance += 1) {
-      const square = {
-        file: piece.square.file + direction.file * distance,
-        rank: piece.square.rank + direction.rank * distance,
-      };
-      if (!isSquare(square)) {
-        break;
-      }
-      const occupant = pieceAt(board, square);
-      if (!cannon) {
-        if (!occupant) {
-          moves.push(square);
-          continue;
-        }
-        if (occupant.side !== piece.side && occupant.role !== "general") {
-          moves.push(square);
-        }
-        break;
-      }
-
-      if (!screened) {
-        if (!occupant) {
-          moves.push(square);
-        } else {
-          screened = true;
-        }
-        continue;
-      }
-
-      if (!occupant) {
-        continue;
-      }
-      if (occupant.side !== piece.side && occupant.role !== "general") {
-        moves.push(square);
-      }
-      break;
-    }
-  }
-  return moves;
+function canLandAt(board: Board, side: Side, f: number, r: number): boolean {
+  if (!inBounds(f, r)) return false;
+  const occupant = board[r * FILE_COUNT + f];
+  return !occupant || (occupant.side !== side && occupant.role !== "general");
 }
 
 function pseudoMoves(board: Board, piece: Piece): Square[] {
   const moves: Square[] = [];
-  switch (piece.role) {
-    case "chariot":
-      return rayMoves(board, piece, false);
-    case "cannon":
-      return rayMoves(board, piece, true);
-    case "horse": {
-      const patterns = [
-        { file: 1, rank: 2, legFile: 0, legRank: 1 },
-        { file: -1, rank: 2, legFile: 0, legRank: 1 },
-        { file: 2, rank: 1, legFile: 1, legRank: 0 },
-        { file: 2, rank: -1, legFile: 1, legRank: 0 },
-        { file: 1, rank: -2, legFile: 0, legRank: -1 },
-        { file: -1, rank: -2, legFile: 0, legRank: -1 },
-        { file: -2, rank: 1, legFile: -1, legRank: 0 },
-        { file: -2, rank: -1, legFile: -1, legRank: 0 },
-      ];
-      for (const pattern of patterns) {
-        const leg = {
-          file: piece.square.file + pattern.legFile,
-          rank: piece.square.rank + pattern.legRank,
-        };
-        if (pieceAt(board, leg)) {
-          continue;
-        }
-        pushIfLandable(moves, board, piece, {
-          file: piece.square.file + pattern.file,
-          rank: piece.square.rank + pattern.rank,
-        });
-      }
-      return moves;
-    }
-    case "elephant": {
-      for (const fileDelta of [-2, 2]) {
-        for (const rankDelta of [-2, 2]) {
-          const destination = {
-            file: piece.square.file + fileDelta,
-            rank: piece.square.rank + rankDelta,
-          };
-          const staysHome = piece.side === "red" ? destination.rank <= 4 : destination.rank >= 5;
-          const eye = {
-            file: piece.square.file + fileDelta / 2,
-            rank: piece.square.rank + rankDelta / 2,
-          };
-          if (staysHome && !pieceAt(board, eye)) {
-            pushIfLandable(moves, board, piece, destination);
+  const { file: pf, rank: pr } = piece.square;
+  const { side, role } = piece;
+  const push = (f: number, r: number) => {
+    if (canLandAt(board, side, f, r)) moves.push({ file: f, rank: r });
+  };
+
+  if (role === "chariot" || role === "cannon") {
+    const cannon = role === "cannon";
+    for (const [df, dr] of ORTHO) {
+      let screened = false;
+      for (let f = pf + df, r = pr + dr; inBounds(f, r); f += df, r += dr) {
+        const occ = board[r * FILE_COUNT + f];
+        if (!cannon) {
+          if (!occ) {
+            moves.push({ file: f, rank: r });
+            continue;
           }
+          if (occ.side !== side && occ.role !== "general") moves.push({ file: f, rank: r });
+          break;
+        }
+        if (!screened) {
+          if (!occ) moves.push({ file: f, rank: r });
+          else screened = true;
+        } else if (occ) {
+          if (occ.side !== side && occ.role !== "general") moves.push({ file: f, rank: r });
+          break;
         }
       }
-      return moves;
     }
-    case "advisor": {
-      for (const fileDelta of [-1, 1]) {
-        for (const rankDelta of [-1, 1]) {
-          const destination = {
-            file: piece.square.file + fileDelta,
-            rank: piece.square.rank + rankDelta,
-          };
-          if (isInsidePalace(piece.side, destination)) {
-            pushIfLandable(moves, board, piece, destination);
-          }
-        }
-      }
-      return moves;
-    }
-    case "general": {
-      for (const direction of ORTHOGONAL_DIRECTIONS) {
-        const destination = {
-          file: piece.square.file + direction.file,
-          rank: piece.square.rank + direction.rank,
-        };
-        if (isInsidePalace(piece.side, destination)) {
-          pushIfLandable(moves, board, piece, destination);
-        }
-      }
-      return moves;
-    }
-    case "soldier": {
-      const forward = piece.side === "red" ? 1 : -1;
-      pushIfLandable(moves, board, piece, {
-        file: piece.square.file,
-        rank: piece.square.rank + forward,
-      });
-      if (crossedRiver(piece.side, piece.square.rank)) {
-        pushIfLandable(moves, board, piece, {
-          file: piece.square.file - 1,
-          rank: piece.square.rank,
-        });
-        pushIfLandable(moves, board, piece, {
-          file: piece.square.file + 1,
-          rank: piece.square.rank,
-        });
-      }
-      return moves;
-    }
+    return moves;
   }
-}
 
-function countBetween(board: Board, from: Square, to: Square): number {
-  const fileDelta = Math.sign(to.file - from.file);
-  const rankDelta = Math.sign(to.rank - from.rank);
-  let count = 0;
-  let file = from.file + fileDelta;
-  let rank = from.rank + rankDelta;
-  while (file !== to.file || rank !== to.rank) {
-    if (pieceAt(board, { file, rank })) {
-      count += 1;
-    }
-    file += fileDelta;
-    rank += rankDelta;
-  }
-  return count;
-}
-
-function attacksSquare(board: Board, piece: Piece, target: Square): boolean {
-  const fileDistance = target.file - piece.square.file;
-  const rankDistance = target.rank - piece.square.rank;
-  const absoluteFile = Math.abs(fileDistance);
-  const absoluteRank = Math.abs(rankDistance);
-
-  switch (piece.role) {
-    case "chariot":
-      return (
-        (fileDistance === 0 || rankDistance === 0) &&
-        countBetween(board, piece.square, target) === 0
-      );
-    case "cannon":
-      return (
-        (fileDistance === 0 || rankDistance === 0) &&
-        countBetween(board, piece.square, target) === 1
-      );
-    case "horse": {
-      if (
-        !((absoluteFile === 1 && absoluteRank === 2) || (absoluteFile === 2 && absoluteRank === 1))
-      ) {
-        return false;
+  switch (role) {
+    case "horse":
+      for (const [df, dr] of DIAG) {
+        if (inBounds(pf, pr + dr) && !board[(pr + dr) * FILE_COUNT + pf])
+          push(pf + df, pr + dr * 2);
+        if (inBounds(pf + df, pr) && !board[pr * FILE_COUNT + pf + df]) push(pf + df * 2, pr + dr);
       }
-      const leg =
-        absoluteRank === 2
-          ? { file: piece.square.file, rank: piece.square.rank + Math.sign(rankDistance) }
-          : { file: piece.square.file + Math.sign(fileDistance), rank: piece.square.rank };
-      return !pieceAt(board, leg);
-    }
-    case "elephant": {
-      if (absoluteFile !== 2 || absoluteRank !== 2) {
-        return false;
+      return moves;
+    case "elephant":
+      for (const [df, dr] of DIAG) {
+        const nr = pr + dr * 2;
+        if (
+          (side === "red" ? nr <= 4 : nr >= 5) &&
+          inBounds(pf + df, pr + dr) &&
+          !board[(pr + dr) * FILE_COUNT + pf + df]
+        ) {
+          push(pf + df * 2, nr);
+        }
       }
-      const staysHome = piece.side === "red" ? target.rank <= 4 : target.rank >= 5;
-      const eye = {
-        file: piece.square.file + fileDistance / 2,
-        rank: piece.square.rank + rankDistance / 2,
-      };
-      return staysHome && !pieceAt(board, eye);
-    }
+      return moves;
     case "advisor":
-      return absoluteFile === 1 && absoluteRank === 1 && isInsidePalace(piece.side, target);
-    case "general": {
-      if (absoluteFile + absoluteRank === 1 && isInsidePalace(piece.side, target)) {
-        return true;
+      for (const [df, dr] of DIAG) if (insidePalace(side, pf + df, pr + dr)) push(pf + df, pr + dr);
+      return moves;
+    case "general":
+      for (const [df, dr] of ORTHO)
+        if (insidePalace(side, pf + df, pr + dr)) push(pf + df, pr + dr);
+      return moves;
+    case "soldier":
+      push(pf, pr + (side === "red" ? 1 : -1));
+      if (crossedRiver(side, pr)) {
+        push(pf - 1, pr);
+        push(pf + 1, pr);
       }
-      const targetPiece = pieceAt(board, target);
-      return (
-        fileDistance === 0 &&
-        targetPiece?.role === "general" &&
-        targetPiece.side !== piece.side &&
-        countBetween(board, piece.square, target) === 0
-      );
-    }
-    case "soldier": {
-      const forward = piece.side === "red" ? 1 : -1;
-      if (fileDistance === 0 && rankDistance === forward) {
-        return true;
-      }
-      return (
-        crossedRiver(piece.side, piece.square.rank) && rankDistance === 0 && absoluteFile === 1
-      );
-    }
+      return moves;
   }
 }
 
 function findGeneral(board: Board, side: Side): Piece | null {
-  // Legal play keeps a general inside its palace, so those nine points are checked first.
   const homeRank = side === "red" ? 0 : 7;
   for (let rank = homeRank; rank < homeRank + 3; rank += 1) {
     for (let file = 3; file <= 5; file += 1) {
       const piece = board[rank * FILE_COUNT + file];
-      if (piece && piece.role === "general" && piece.side === side) {
-        return piece;
-      }
+      if (piece?.role === "general" && piece.side === side) return piece;
     }
   }
   return board.find((piece) => piece?.side === side && piece.role === "general") ?? null;
@@ -458,13 +256,80 @@ function findGeneral(board: Board, side: Side): Piece | null {
 
 function isInCheckOnBoard(board: Board, side: Side): boolean {
   const general = findGeneral(board, side);
-  if (!general) {
-    return true;
+  if (!general) return true;
+  const { file: gf, rank: gr } = general.square;
+  const enemy = otherSide(side);
+
+  // Orthogonal rays: enemy chariot, flying general, or cannon behind one screen.
+  for (const [df, dr] of ORTHO) {
+    let screened = false;
+    for (let f = gf + df, r = gr + dr; inBounds(f, r); f += df, r += dr) {
+      const p = board[r * FILE_COUNT + f];
+      if (!p) continue;
+      if (!screened) {
+        if (p.side === enemy) {
+          if (p.role === "chariot") return true;
+          if (
+            p.role === "general" &&
+            (df === 0 || (Math.abs(f - gf) + Math.abs(r - gr) === 1 && insidePalace(enemy, gf, gr)))
+          ) {
+            return true;
+          }
+        }
+        screened = true;
+      } else {
+        if (p.side === enemy && p.role === "cannon") return true;
+        break;
+      }
+    }
   }
-  for (let index = 0; index < BOARD_SIZE; index += 1) {
-    const piece = board[index];
-    if (piece && piece.side !== side && attacksSquare(board, piece, general.square)) {
-      return true;
+
+  // Enemy soldiers: forward attack or sideways attack after crossing the river.
+  const backRank = gr - (enemy === "red" ? 1 : -1);
+  if (inBounds(gf, backRank)) {
+    const p = board[backRank * FILE_COUNT + gf];
+    if (p?.side === enemy && p.role === "soldier") return true;
+  }
+  if (crossedRiver(enemy, gr)) {
+    for (const df of [-1, 1]) {
+      const nf = gf + df;
+      if (inBounds(nf, gr)) {
+        const p = board[gr * FILE_COUNT + nf];
+        if (p?.side === enemy && p.role === "soldier") return true;
+      }
+    }
+  }
+
+  // Enemy horses (legs lie on the four diagonal squares adjacent to the general).
+  for (const [df, dr] of DIAG) {
+    const lf = gf + df;
+    const lr = gr + dr;
+    if (!inBounds(lf, lr) || board[lr * FILE_COUNT + lf]) continue;
+    for (const [hf, hr] of [
+      [gf + df, gr + dr * 2],
+      [gf + df * 2, gr + dr],
+    ] as const) {
+      if (inBounds(hf, hr)) {
+        const p = board[hr * FILE_COUNT + hf];
+        if (p?.side === enemy && p.role === "horse") return true;
+      }
+    }
+  }
+
+  // Synthetic fixture guard: general placed in enemy half could face enemy advisor/elephant.
+  if (side === "red" ? gr >= 5 : gr <= 4) {
+    const advOk = insidePalace(enemy, gf, gr);
+    for (const [df, dr] of DIAG) {
+      if (advOk && inBounds(gf + df, gr + dr)) {
+        const p = board[(gr + dr) * FILE_COUNT + gf + df];
+        if (p?.side === enemy && p.role === "advisor") return true;
+      }
+      const ef = gf + df * 2;
+      const er = gr + dr * 2;
+      if (inBounds(ef, er) && !board[(gr + dr) * FILE_COUNT + gf + df]) {
+        const p = board[er * FILE_COUNT + ef];
+        if (p?.side === enemy && p.role === "elephant") return true;
+      }
     }
   }
   return false;
@@ -486,19 +351,13 @@ function moveWithoutSelfCheck(board: Board, piece: Piece, to: Square): Board | n
   return isInCheckOnBoard(next, piece.side) ? null : next;
 }
 
-function legalMovesForPiece(board: Board, piece: Piece): Square[] {
-  return pseudoMoves(board, piece).filter((to) => moveWithoutSelfCheck(board, piece, to) !== null);
-}
-
 export function getLegalMoves(state: GameState, pieceId: string): Square[] {
-  if (state.status.kind !== "playing") {
-    return [];
-  }
+  if (state.status.kind !== "playing") return [];
   const piece = state.board.find((candidate) => candidate?.id === pieceId);
-  if (!piece || piece.side !== state.sideToMove) {
-    return [];
-  }
-  return legalMovesForPiece(state.board, piece);
+  if (!piece || piece.side !== state.sideToMove) return [];
+  return pseudoMoves(state.board, piece).filter(
+    (to) => moveWithoutSelfCheck(state.board, piece, to) !== null,
+  );
 }
 
 function sideHasLegalMove(board: Board, side: Side): boolean {
@@ -514,8 +373,7 @@ export function formatSquareCoordinate(square: Square): string {
 }
 
 function notation(piece: Piece, from: Square, to: Square): string {
-  const sideLabel = piece.side === "red" ? "红" : "黑";
-  return `${sideLabel}·${ROLE_LABELS[piece.side][piece.role]} ${formatSquareCoordinate(from)} → ${formatSquareCoordinate(to)}`;
+  return `${piece.side === "red" ? "红" : "黑"}·${ROLE_LABELS[piece.side][piece.role]} ${formatSquareCoordinate(from)} → ${formatSquareCoordinate(to)}`;
 }
 
 function rejected(
@@ -533,45 +391,22 @@ function rejected(
   return { state, events: [], error: { code, message } };
 }
 
-function eventId(revision: number, sequence: number): string {
-  return `${revision}:${sequence}`;
-}
+const eventId = (revision: number, sequence: number): string => `${revision}:${sequence}`;
 
 function replayCommand(command: GameCommand): ReplayCommand {
   if (command.type === "move") {
     return { type: "move", from: cloneSquare(command.from), to: cloneSquare(command.to) };
   }
-  if (command.type === "resign" && command.side) {
-    return { type: "resign", side: command.side };
-  }
-  return { type: command.type };
+  return command.type === "resign" && command.side
+    ? { type: "resign", side: command.side }
+    : { type: command.type };
 }
 
 function endedStatus(
   winner: Side | null,
   reason: Extract<GameStatus, { kind: "ended" }>["reason"],
 ): Extract<GameStatus, { kind: "ended" }> {
-  return {
-    kind: "ended",
-    outcome: winner ? `${winner}-win` : "draw",
-    winner,
-    reason,
-  };
-}
-
-/**
- * Records one more occurrence without copying the game's whole position history.
- * Lookups read through to `counts`; enumeration sees only the new key, so this
- * is reserved for short-lived search positions.
- */
-function layerRepetitionCount(
-  counts: Readonly<Record<string, number>>,
-  positionKey: string,
-  count: number,
-): Readonly<Record<string, number>> {
-  const layered = Object.create(counts) as Record<string, number>;
-  layered[positionKey] = count;
-  return layered;
+  return { kind: "ended", outcome: winner ? `${winner}-win` : "draw", winner, reason };
 }
 
 function advancePosition(
@@ -585,19 +420,21 @@ function advancePosition(
   const noCapturePlies = captured ? 0 : state.noCapturePlies + 1;
   const positionKey = getPositionKey({ board, sideToMove, rulesetId: state.rulesetId });
   const repetitionCount = (state.repetitionCounts[positionKey] ?? 0) + 1;
-  const repetitionCounts = layerRepetition
-    ? layerRepetitionCount(state.repetitionCounts, positionKey, repetitionCount)
-    : { ...state.repetitionCounts, [positionKey]: repetitionCount };
-  let status: GameStatus;
-  if (!sideHasLegalMove(board, sideToMove)) {
-    status = endedStatus(state.sideToMove, inCheck ? "checkmate" : "stalemate");
-  } else if (repetitionCount >= 3) {
-    status = endedStatus(null, "repetition");
-  } else if (noCapturePlies >= 100) {
-    status = endedStatus(null, "no-capture");
+  let repetitionCounts: Readonly<Record<string, number>>;
+  if (layerRepetition) {
+    const layered = Object.create(state.repetitionCounts) as Record<string, number>;
+    layered[positionKey] = repetitionCount;
+    repetitionCounts = layered;
   } else {
-    status = { kind: "playing", check: inCheck ? sideToMove : null };
+    repetitionCounts = { ...state.repetitionCounts, [positionKey]: repetitionCount };
   }
+  const status: GameStatus = !sideHasLegalMove(board, sideToMove)
+    ? endedStatus(state.sideToMove, inCheck ? "checkmate" : "stalemate")
+    : repetitionCount >= 3
+      ? endedStatus(null, "repetition")
+      : noCapturePlies >= 100
+        ? endedStatus(null, "no-capture")
+        : { kind: "playing", check: inCheck ? sideToMove : null };
   return {
     board,
     sideToMove,
@@ -608,12 +445,6 @@ function advancePosition(
   };
 }
 
-/**
- * Legal search candidates share move and terminal rules with authoritative dispatch.
- * `layerRepetition` makes successors layer their repetition counts over this
- * position's instead of copying them; a layered position must only be advanced
- * the same way.
- */
 export function getLegalPositionMoves(
   state: PositionState,
   { layerRepetition = false }: { layerRepetition?: boolean } = {},
@@ -625,13 +456,14 @@ export function getLegalPositionMoves(
     advance: () => PositionState;
   }> = [];
   if (state.status.kind !== "playing") return moves;
+  const enemy = otherSide(state.sideToMove);
   for (const piece of state.board) {
     if (!piece || piece.side !== state.sideToMove) continue;
     for (const to of pseudoMoves(state.board, piece)) {
       const board = moveWithoutSelfCheck(state.board, piece, to);
       if (!board) continue;
       const captured = pieceAt(state.board, to);
-      const givesCheck = isInCheckOnBoard(board, otherSide(state.sideToMove));
+      const givesCheck = isInCheckOnBoard(board, enemy);
       moves.push({
         from: piece.square,
         to,
@@ -647,16 +479,13 @@ function dispatchMove(
   state: GameState,
   command: Extract<GameCommand, { type: "move" }>,
 ): DispatchResult {
-  if (state.status.kind === "ended") {
+  if (state.status.kind === "ended")
     return rejected(state, "game-over", "The game has already ended.");
-  }
   if (!isSquare(command.from) || !isSquare(command.to)) {
     return rejected(state, "invalid-square", "Move coordinates must be on the 9 by 10 board.");
   }
   const piece = pieceAt(state.board, command.from);
-  if (!piece) {
-    return rejected(state, "no-piece", "There is no piece on the source square.");
-  }
+  if (!piece) return rejected(state, "no-piece", "There is no piece on the source square.");
   if (piece.side !== state.sideToMove) {
     return rejected(
       state,
@@ -664,7 +493,9 @@ function dispatchMove(
       "The selected piece does not belong to the side to move.",
     );
   }
-  const nextBoard = pseudoMoves(state.board, piece).some((square) => sameSquare(square, command.to))
+  const nextBoard = pseudoMoves(state.board, piece).some(
+    (sq) => sq.file === command.to.file && sq.rank === command.to.rank,
+  )
     ? moveWithoutSelfCheck(state.board, piece, command.to)
     : null;
   if (!nextBoard) {
@@ -685,11 +516,12 @@ function dispatchMove(
   const nextSide = otherSide(state.sideToMove);
   const nextRevision = state.revision + 1;
   const inCheck = isInCheckOnBoard(nextBoard, nextSide);
-  const {
-    noCapturePlies: nextNoCapturePlies,
-    repetitionCounts: nextRepetitionCounts,
-    status,
-  } = advancePosition(state, nextBoard, target, inCheck);
+  const { noCapturePlies, repetitionCounts, status } = advancePosition(
+    state,
+    nextBoard,
+    target,
+    inCheck,
+  );
 
   const move: MoveRecord = {
     revision: nextRevision,
@@ -709,9 +541,9 @@ function dispatchMove(
     board: nextBoard,
     sideToMove: nextSide,
     revision: nextRevision,
-    noCapturePlies: nextNoCapturePlies,
+    noCapturePlies,
     history: [...state.history, move],
-    repetitionCounts: nextRepetitionCounts,
+    repetitionCounts,
     status,
     lastAction: { kind: "move", move },
     commandLog: [...state.commandLog, replayCommand(command)],
@@ -757,9 +589,7 @@ function dispatchUndo(
     return rejected(state, "cannot-undo", "Only the immediately preceding move can be undone.");
   }
   const move = state.history.at(-1);
-  if (!move) {
-    return rejected(state, "cannot-undo", "There is no move to undo.");
-  }
+  if (!move) return rejected(state, "cannot-undo", "There is no move to undo.");
   const movedPiece = pieceAt(state.board, move.to);
   if (!movedPiece || movedPiece.id !== move.pieceId) {
     return rejected(state, "cannot-undo", "The board no longer matches the move being undone.");
@@ -770,20 +600,19 @@ function dispatchUndo(
     : null;
   board[boardIndex(move.from)] = { ...movedPiece, square: cloneSquare(move.from) };
   const revision = state.revision + 1;
-  const nextState: GameState = {
-    ...state,
-    board,
-    sideToMove: move.side,
-    revision,
-    noCapturePlies: move.beforeNoCapturePlies,
-    history: state.history.slice(0, -1),
-    repetitionCounts: move.beforeRepetitionCounts,
-    status: move.beforeStatus,
-    lastAction: { kind: "undo", move },
-    commandLog: [...state.commandLog, replayCommand(command)],
-  };
   return {
-    state: nextState,
+    state: {
+      ...state,
+      board,
+      sideToMove: move.side,
+      revision,
+      noCapturePlies: move.beforeNoCapturePlies,
+      history: state.history.slice(0, -1),
+      repetitionCounts: move.beforeRepetitionCounts,
+      status: move.beforeStatus,
+      lastAction: { kind: "undo", move },
+      commandLog: [...state.commandLog, replayCommand(command)],
+    },
     events: [{ type: "MoveUndone", revision, eventId: eventId(revision, 0), move }],
   };
 }
@@ -792,21 +621,19 @@ function dispatchResign(
   state: GameState,
   command: Extract<GameCommand, { type: "resign" }>,
 ): DispatchResult {
-  if (state.status.kind === "ended") {
+  if (state.status.kind === "ended")
     return rejected(state, "game-over", "The game has already ended.");
-  }
   const resigningSide = command.side ?? state.sideToMove;
   const revision = state.revision + 1;
   const status = endedStatus(otherSide(resigningSide), "resignation");
-  const nextState: GameState = {
-    ...state,
-    revision,
-    status,
-    lastAction: { kind: "resign", side: resigningSide },
-    commandLog: [...state.commandLog, replayCommand(command)],
-  };
   return {
-    state: nextState,
+    state: {
+      ...state,
+      revision,
+      status,
+      lastAction: { kind: "resign", side: resigningSide },
+      commandLog: [...state.commandLog, replayCommand(command)],
+    },
     events: [
       { type: "Resigned", revision, eventId: eventId(revision, 0), side: resigningSide },
       { type: "GameEnded", revision, eventId: eventId(revision, 1), status },

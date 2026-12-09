@@ -116,11 +116,6 @@ export interface PeerSessionOptions {
   readonly onFrameRejected?: (reason: PeerSessionFrameRejection) => void;
 }
 
-interface QueuedFrame {
-  readonly frame: string;
-  readonly bytes: number;
-}
-
 const defaultTimers: PeerSessionTimers = {
   setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
@@ -134,11 +129,9 @@ export class PeerSessionError extends Error {
 }
 
 export class PeerSession {
-  private readonly identity: PeerSessionIdentity;
-  private readonly peerConnectionFactory: PeerSessionOptions["peerConnectionFactory"];
+  private readonly options: PeerSessionOptions;
   private readonly timers: PeerSessionTimers;
   private readonly now: () => number;
-  private readonly rtcConfiguration: RTCConfiguration | undefined;
   private readonly signalingTtlMs: number;
   private readonly gatherTimeoutMs: number;
   private readonly connectTimeoutMs: number;
@@ -146,12 +139,10 @@ export class PeerSession {
   private readonly maxBufferedAmountBytes: number;
   private readonly bufferedAmountLowThreshold: number;
   private readonly inboundRateLimit: Readonly<{ maximumFrames: number; windowMs: number }>;
-  private readonly onFrame: (frame: string) => void;
-  private readonly onFrameRejected: ((reason: PeerSessionFrameRejection) => void) | undefined;
   private readonly subscribers = new Set<(snapshot: PeerSessionSnapshot) => void>();
   private readonly disposers: Array<() => void> = [];
   private readonly timerHandles = new Set<unknown>();
-  private readonly sendQueue: QueuedFrame[] = [];
+  private readonly sendQueue: Array<{ readonly frame: string; readonly bytes: number }> = [];
   private readonly inboundFrameTimes: number[] = [];
 
   private peerConnection: PeerConnectionPort | null = null;
@@ -176,12 +167,10 @@ export class PeerSession {
   };
 
   constructor(options: PeerSessionOptions) {
-    this.identity = options.identity;
+    this.options = options;
     this.remotePeerId = options.identity.remotePeerId ?? null;
-    this.peerConnectionFactory = options.peerConnectionFactory;
     this.timers = options.timers ?? defaultTimers;
     this.now = options.now ?? Date.now;
-    this.rtcConfiguration = options.rtcConfiguration;
     this.signalingTtlMs = options.signalingTtlMs ?? 10 * 60_000;
     this.gatherTimeoutMs = options.gatherTimeoutMs ?? 15_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
@@ -189,8 +178,6 @@ export class PeerSession {
     this.maxBufferedAmountBytes = options.maxBufferedAmountBytes ?? 256 * 1024;
     this.bufferedAmountLowThreshold = options.bufferedAmountLowThreshold ?? 64 * 1024;
     this.inboundRateLimit = options.inboundRateLimit ?? { maximumFrames: 120, windowMs: 10_000 };
-    this.onFrame = options.onFrame;
-    this.onFrameRejected = options.onFrameRejected;
   }
 
   getSnapshot(): PeerSessionSnapshot {
@@ -207,83 +194,69 @@ export class PeerSession {
   }
 
   async createOffer(): Promise<string> {
-    this.assertRole("host");
-    this.assertPhase("idle");
+    this.assertReady("host", "idle");
     const generation = this.generation;
     const peerConnection = this.ensurePeerConnection(generation);
-
-    try {
+    return this.runSignaling(generation, async () => {
       const channel = peerConnection.createDataChannel(CHANNEL_LABEL, { ordered: true });
-      if (!this.attachDataChannel(channel, generation)) {
-        throw new PeerSessionError("invalid-state");
-      }
+      if (!this.attachDataChannel(channel, generation)) throw new PeerSessionError("invalid-state");
       this.publish("gathering");
-      const offer = await peerConnection.createOffer();
-      this.assertCurrent(generation);
-      await peerConnection.setLocalDescription(offer);
-      this.assertCurrent(generation);
-      await this.waitForIceGathering(generation);
-      const description = this.requireLocalDescription("offer");
+      const description = await this.gatherLocalDescription(peerConnection, "offer", generation);
+      const { identity } = this.options;
       const createdAt = this.now();
       const message: SignalingOfferV1 = {
         signalVersion: SIGNALING_VERSION,
         kind: "offer",
-        sessionId: this.identity.sessionId,
-        pairingId: this.identity.pairingId,
-        matchId: this.identity.matchId,
-        hostPeerId: this.identity.localPeerId,
-        intent: this.identity.intent,
+        sessionId: identity.sessionId,
+        pairingId: identity.pairingId,
+        matchId: identity.matchId,
+        hostPeerId: identity.localPeerId,
+        intent: identity.intent,
         createdAt,
         expiresAt: createdAt + this.signalingTtlMs,
         description,
       };
-      const encoded = encodeSignalingMessageV1(message);
-      if (!encoded.ok) throw new PeerSessionError("invalid-signal");
+      const encoded = this.encodeSignal(message);
       this.activeOffer = message;
       this.publish("waiting-answer");
-      return encoded.value;
-    } catch (error) {
-      this.failUnexpectedSignaling(error, generation);
-      throw this.normalizeError(error);
-    }
+      return encoded;
+    });
   }
 
   async acceptOffer(frame: string): Promise<string> {
-    this.assertRole("guest");
-    this.assertPhase("idle");
-    const offer = this.decodeSignal(frame, "offer");
-    if (offer.kind !== "offer") throw new PeerSessionError("invalid-signal");
-    this.assertOfferIdentity(offer);
-    this.assertSignalFresh(offer);
+    this.assertReady("guest", "idle");
+    const offer = this.decodeFreshSignal(frame, "offer");
+    const { identity } = this.options;
+    if (
+      !this.matchesBaseIdentity(offer, identity) ||
+      (this.remotePeerId !== null && offer.hostPeerId !== this.remotePeerId) ||
+      offer.hostPeerId === identity.localPeerId
+    ) {
+      throw new PeerSessionError("identity-mismatch");
+    }
+    this.remotePeerId = offer.hostPeerId;
 
     const generation = this.generation;
     const peerConnection = this.ensurePeerConnection(generation);
-    try {
+    return this.runSignaling(generation, async () => {
       this.publish("gathering");
       await peerConnection.setRemoteDescription(offer.description);
       this.assertCurrent(generation);
-      const answer = await peerConnection.createAnswer();
-      this.assertCurrent(generation);
-      await peerConnection.setLocalDescription(answer);
-      this.assertCurrent(generation);
-      await this.waitForIceGathering(generation);
-      const description = this.requireLocalDescription("answer");
+      const description = await this.gatherLocalDescription(peerConnection, "answer", generation);
       const createdAt = this.now();
-      const message: SignalingAnswerV1 = {
+      const encoded = this.encodeSignal({
         signalVersion: SIGNALING_VERSION,
         kind: "answer",
         sessionId: offer.sessionId,
         pairingId: offer.pairingId,
         matchId: offer.matchId,
         hostPeerId: offer.hostPeerId,
-        guestPeerId: this.identity.localPeerId,
+        guestPeerId: identity.localPeerId,
         intent: offer.intent,
         createdAt,
         expiresAt: createdAt + this.signalingTtlMs,
         description,
-      };
-      const encoded = encodeSignalingMessageV1(message);
-      if (!encoded.ok) throw new PeerSessionError("invalid-signal");
+      });
       if (
         peerConnection.connectionState === "connecting" ||
         peerConnection.connectionState === "connected"
@@ -292,34 +265,33 @@ export class PeerSession {
       } else {
         this.publish("answer-ready");
       }
-      return encoded.value;
-    } catch (error) {
-      this.failUnexpectedSignaling(error, generation);
-      throw this.normalizeError(error);
-    }
+      return encoded;
+    });
   }
 
   async acceptAnswer(frame: string): Promise<void> {
-    this.assertRole("host");
-    this.assertPhase("waiting-answer");
+    this.assertReady("host", "waiting-answer");
     const offer = this.activeOffer;
     if (offer === null) throw new PeerSessionError("invalid-state");
-    const answer = this.decodeSignal(frame, "answer");
-    if (answer.kind !== "answer") throw new PeerSessionError("invalid-signal");
-    this.assertAnswerIdentity(answer, offer);
-    this.assertSignalFresh(answer);
+    const answer = this.decodeFreshSignal(frame, "answer");
+    if (
+      !this.matchesBaseIdentity(answer, offer) ||
+      answer.hostPeerId !== offer.hostPeerId ||
+      answer.hostPeerId !== this.options.identity.localPeerId ||
+      (this.remotePeerId !== null && answer.guestPeerId !== this.remotePeerId)
+    ) {
+      throw new PeerSessionError("identity-mismatch");
+    }
+    this.remotePeerId = answer.guestPeerId;
 
     const generation = this.generation;
     const peerConnection = this.peerConnection;
     if (peerConnection === null) throw new PeerSessionError("invalid-state");
-    try {
+    await this.runSignaling(generation, async () => {
       await peerConnection.setRemoteDescription(answer.description);
       this.assertCurrent(generation);
       this.beginConnecting(generation);
-    } catch (error) {
-      this.failUnexpectedSignaling(error, generation);
-      throw this.normalizeError(error);
-    }
+    });
   }
 
   send(frame: string): PeerSessionSendResult {
@@ -328,8 +300,7 @@ export class PeerSession {
     if (this.phase !== "open" || channel?.readyState !== "open" || peerConnection === null) {
       return { ok: false, reason: "not-open" };
     }
-
-    const bytes = this.byteLength(frame);
+    const bytes = textEncoder.encode(frame).byteLength;
     const negotiatedMaximum = peerConnection.sctp?.maxMessageSize ?? 0;
     if (bytes > MAX_ONLINE_FRAME_BYTES || (negotiatedMaximum > 0 && bytes > negotiatedMaximum)) {
       return { ok: false, reason: "message-too-large" };
@@ -349,7 +320,13 @@ export class PeerSession {
       return { ok: true, queued: true };
     }
 
-    return this.sendImmediately(frame);
+    try {
+      channel.send(frame);
+      return { ok: true, queued: false };
+    } catch {
+      this.fail("send-error");
+      return { ok: false, reason: "send-error" };
+    }
   }
 
   close(): void {
@@ -362,32 +339,64 @@ export class PeerSession {
     this.close();
   }
 
+  private async runSignaling<T>(generation: number, work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      if (this.isCurrent(generation)) this.fail("signaling-error");
+      throw error instanceof Error ? error : new PeerSessionError("invalid-state");
+    }
+  }
+
+  private async gatherLocalDescription<Kind extends "offer" | "answer">(
+    peerConnection: PeerConnectionPort,
+    kind: Kind,
+    generation: number,
+  ): Promise<Readonly<{ type: Kind; sdp: string }>> {
+    const created =
+      kind === "offer" ? await peerConnection.createOffer() : await peerConnection.createAnswer();
+    this.assertCurrent(generation);
+    await peerConnection.setLocalDescription(created);
+    this.assertCurrent(generation);
+    await this.waitForIceGathering(generation);
+    const description = this.peerConnection?.localDescription;
+    if (description?.type !== kind || typeof description.sdp !== "string") {
+      throw new PeerSessionError("invalid-signal");
+    }
+    return { type: kind, sdp: description.sdp };
+  }
+
+  private listen(
+    target: Pick<PeerConnectionPort, "addEventListener" | "removeEventListener">,
+    type: string,
+    generation: number,
+    handler: (event: Event) => void,
+  ): EventListener {
+    const wrapped: EventListener = (event) => {
+      if (this.isCurrent(generation)) handler(event);
+    };
+    target.addEventListener(type, wrapped);
+    this.disposers.push(() => target.removeEventListener(type, wrapped));
+    return wrapped;
+  }
+
   private ensurePeerConnection(generation: number): PeerConnectionPort {
     if (this.peerConnection !== null) return this.peerConnection;
-    const peerConnection = this.peerConnectionFactory(this.rtcConfiguration);
+    const peerConnection = this.options.peerConnectionFactory(this.options.rtcConfiguration);
     this.peerConnection = peerConnection;
 
-    const onConnectionStateChange: EventListener = () => {
-      if (!this.isCurrent(generation)) return;
-      this.handleConnectionStateChange(generation);
-    };
-    peerConnection.addEventListener("connectionstatechange", onConnectionStateChange);
-    this.disposers.push(() => {
-      peerConnection.removeEventListener("connectionstatechange", onConnectionStateChange);
-    });
-
-    const onDataChannel: EventListener = (event) => {
-      if (!this.isCurrent(generation)) return;
+    this.listen(peerConnection, "connectionstatechange", generation, () =>
+      this.handleConnectionStateChange(generation),
+    );
+    this.listen(peerConnection, "datachannel", generation, (event) => {
       const channel = (event as RTCDataChannelEvent).channel;
-      if (this.identity.role !== "guest" || this.dataChannel !== null) {
+      if (this.options.identity.role !== "guest" || this.dataChannel !== null) {
         channel.close();
         this.fail("invalid-channel");
         return;
       }
       this.attachDataChannel(channel, generation);
-    };
-    peerConnection.addEventListener("datachannel", onDataChannel);
-    this.disposers.push(() => peerConnection.removeEventListener("datachannel", onDataChannel));
+    });
     this.publish();
     return peerConnection;
   }
@@ -399,39 +408,13 @@ export class PeerSession {
       return false;
     }
     channel.bufferedAmountLowThreshold = this.bufferedAmountLowThreshold;
-
-    const onOpen: EventListener = () => {
-      if (!this.isCurrent(generation)) return;
-      this.transitionToOpen();
-    };
-    const onMessage: EventListener = (event) => {
-      if (!this.isCurrent(generation)) return;
-      this.handleMessage((event as MessageEvent<unknown>).data);
-    };
-    const onBufferedAmountLow: EventListener = () => {
-      if (!this.isCurrent(generation)) return;
-      this.drainQueue();
-    };
-    const onClose: EventListener = () => {
-      if (this.isCurrent(generation)) this.fail("channel-closed");
-    };
-    const onError: EventListener = () => {
-      if (this.isCurrent(generation)) this.fail("channel-error");
-    };
-
-    channel.addEventListener("open", onOpen);
-    channel.addEventListener("message", onMessage);
-    channel.addEventListener("bufferedamountlow", onBufferedAmountLow);
-    channel.addEventListener("close", onClose);
-    channel.addEventListener("error", onError);
-    this.disposers.push(() => {
-      channel.removeEventListener("open", onOpen);
-      channel.removeEventListener("message", onMessage);
-      channel.removeEventListener("bufferedamountlow", onBufferedAmountLow);
-      channel.removeEventListener("close", onClose);
-      channel.removeEventListener("error", onError);
-    });
-
+    const onOpen = this.listen(channel, "open", generation, () => this.transitionToOpen());
+    this.listen(channel, "message", generation, (event) =>
+      this.handleMessage((event as MessageEvent<unknown>).data),
+    );
+    this.listen(channel, "bufferedamountlow", generation, () => this.drainQueue());
+    this.listen(channel, "close", generation, () => this.fail("channel-closed"));
+    this.listen(channel, "error", generation, () => this.fail("channel-error"));
     if (channel.readyState === "open") onOpen({ type: "open" } as Event);
     return true;
   }
@@ -452,13 +435,11 @@ export class PeerSession {
         else resolve();
       };
       const onGatheringChange: EventListener = () => {
-        if (!this.isCurrent(generation)) return;
-        if (peerConnection.iceGatheringState === "complete") finish();
+        if (this.isCurrent(generation) && peerConnection.iceGatheringState === "complete") finish();
       };
       peerConnection.addEventListener("icegatheringstatechange", onGatheringChange);
       const timeout = this.schedule(() => {
-        const error = new PeerSessionError("gather-timeout");
-        finish(error);
+        finish(new PeerSessionError("gather-timeout"));
         this.fail("gather-timeout");
       }, this.gatherTimeoutMs);
       this.disposers.push(() => finish(new PeerSessionError("invalid-state")));
@@ -473,7 +454,7 @@ export class PeerSession {
       return;
     }
     this.publish("connecting");
-    this.clearConnectTimer();
+    this.clearTimer(this.connectTimer);
     this.connectTimer = this.schedule(() => {
       this.connectTimer = null;
       if (this.isCurrent(generation) && this.phase !== "open") this.fail("connect-timeout");
@@ -484,11 +465,8 @@ export class PeerSession {
     const state = this.peerConnection?.connectionState;
     if (state === "failed" || state === "closed") {
       this.fail("connection-failed");
-      return;
-    }
-    if (state === "disconnected") {
-      this.clearConnectTimer();
-      this.clearDisconnectTimer();
+    } else if (state === "disconnected") {
+      this.clearTransitionTimers();
       this.publish("disconnected-grace");
       this.disconnectTimer = this.schedule(() => {
         this.disconnectTimer = null;
@@ -496,17 +474,14 @@ export class PeerSession {
           this.fail("disconnect-timeout");
         }
       }, this.disconnectGraceMs);
-      return;
-    }
-    if (this.phase === "answer-ready" && (state === "connecting" || state === "connected")) {
+    } else if (this.phase === "answer-ready" && (state === "connecting" || state === "connected")) {
       this.beginConnecting(generation);
-      return;
-    }
-    if (this.phase === "disconnected-grace") {
+    } else if (this.phase === "disconnected-grace") {
       if (this.dataChannel?.readyState === "open") {
         this.transitionToOpen();
       } else {
-        this.clearDisconnectTimer();
+        this.clearTimer(this.disconnectTimer);
+        this.disconnectTimer = null;
         this.beginConnecting(generation);
       }
     }
@@ -515,15 +490,14 @@ export class PeerSession {
   private handleMessage(data: unknown): void {
     if (!this.consumeInboundRateSlot()) return;
     if (typeof data !== "string") {
-      this.onFrameRejected?.("binary");
+      this.options.onFrameRejected?.("binary");
       return;
     }
-    if (this.byteLength(data) > MAX_ONLINE_FRAME_BYTES) {
-      this.onFrameRejected?.("message-too-large");
+    if (textEncoder.encode(data).byteLength > MAX_ONLINE_FRAME_BYTES) {
+      this.options.onFrameRejected?.("message-too-large");
       return;
     }
-
-    this.onFrame(data);
+    this.options.onFrame(data);
   }
 
   private consumeInboundRateSlot(): boolean {
@@ -535,9 +509,10 @@ export class PeerSession {
     this.inboundRateLimitedUntil = 0;
 
     const oldestAllowed = now - this.inboundRateLimit.windowMs;
-    while (this.inboundFrameHead < this.inboundFrameTimes.length) {
-      const frameTime = this.inboundFrameTimes[this.inboundFrameHead];
-      if (frameTime === undefined || frameTime > oldestAllowed) break;
+    while (
+      this.inboundFrameHead < this.inboundFrameTimes.length &&
+      this.inboundFrameTimes[this.inboundFrameHead]! <= oldestAllowed
+    ) {
       this.inboundFrameHead += 1;
     }
     if (
@@ -552,7 +527,7 @@ export class PeerSession {
       this.inboundRateLimit.maximumFrames
     ) {
       this.inboundRateLimitedUntil = now + this.inboundRateLimit.windowMs;
-      this.onFrameRejected?.("rate-limit");
+      this.options.onFrameRejected?.("rate-limit");
       return false;
     }
     this.inboundFrameTimes.push(now);
@@ -560,8 +535,7 @@ export class PeerSession {
   }
 
   private transitionToOpen(): void {
-    this.clearConnectTimer();
-    this.clearDisconnectTimer();
+    this.clearTransitionTimers();
     this.publish("open");
     this.drainQueue();
   }
@@ -586,73 +560,40 @@ export class PeerSession {
     if (changed) this.publish();
   }
 
-  private sendImmediately(frame: string): PeerSessionSendResult {
-    try {
-      this.dataChannel?.send(frame);
-      return { ok: true, queued: false };
-    } catch {
-      this.fail("send-error");
-      return { ok: false, reason: "send-error" };
-    }
-  }
-
-  private decodeSignal(frame: string, kind: "offer" | "answer") {
+  private decodeFreshSignal<Kind extends "offer" | "answer">(
+    frame: string,
+    kind: Kind,
+  ): Kind extends "offer" ? SignalingOfferV1 : SignalingAnswerV1 {
     const decoded = decodeSignalingMessageV1(frame, kind);
-    if (!decoded.ok) throw new PeerSessionError("invalid-signal");
-    return decoded.value;
-  }
-
-  private assertOfferIdentity(offer: SignalingOfferV1): void {
-    if (
-      offer.sessionId !== this.identity.sessionId ||
-      offer.pairingId !== this.identity.pairingId ||
-      offer.matchId !== this.identity.matchId ||
-      (this.remotePeerId !== null && offer.hostPeerId !== this.remotePeerId) ||
-      offer.intent !== this.identity.intent ||
-      offer.hostPeerId === this.identity.localPeerId
-    ) {
-      throw new PeerSessionError("identity-mismatch");
-    }
-    this.remotePeerId = offer.hostPeerId;
-  }
-
-  private assertAnswerIdentity(answer: SignalingAnswerV1, offer: SignalingOfferV1): void {
-    if (
-      answer.sessionId !== offer.sessionId ||
-      answer.pairingId !== offer.pairingId ||
-      answer.matchId !== offer.matchId ||
-      answer.hostPeerId !== offer.hostPeerId ||
-      answer.hostPeerId !== this.identity.localPeerId ||
-      (this.remotePeerId !== null && answer.guestPeerId !== this.remotePeerId) ||
-      answer.intent !== offer.intent
-    ) {
-      throw new PeerSessionError("identity-mismatch");
-    }
-    this.remotePeerId = answer.guestPeerId;
-  }
-
-  private assertSignalFresh(signal: SignalingOfferV1 | SignalingAnswerV1): void {
-    if (isSignalingMessageExpired(signal, this.now())) {
+    if (!decoded.ok || decoded.value.kind !== kind) throw new PeerSessionError("invalid-signal");
+    if (isSignalingMessageExpired(decoded.value, this.now())) {
       throw new PeerSessionError("signal-expired");
     }
+    return decoded.value as Kind extends "offer" ? SignalingOfferV1 : SignalingAnswerV1;
   }
 
-  private requireLocalDescription<Kind extends "offer" | "answer">(
-    kind: Kind,
-  ): Readonly<{ type: Kind; sdp: string }> {
-    const description = this.peerConnection?.localDescription;
-    if (description?.type !== kind || typeof description.sdp !== "string") {
-      throw new PeerSessionError("invalid-signal");
+  private encodeSignal(message: SignalingOfferV1 | SignalingAnswerV1): string {
+    const encoded = encodeSignalingMessageV1(message);
+    if (!encoded.ok) throw new PeerSessionError("invalid-signal");
+    return encoded.value;
+  }
+
+  private matchesBaseIdentity(
+    left: Pick<SignalingOfferV1, "sessionId" | "pairingId" | "matchId" | "intent">,
+    right: Pick<PeerSessionIdentity, "sessionId" | "pairingId" | "matchId" | "intent">,
+  ): boolean {
+    return (
+      left.sessionId === right.sessionId &&
+      left.pairingId === right.pairingId &&
+      left.matchId === right.matchId &&
+      left.intent === right.intent
+    );
+  }
+
+  private assertReady(role: PeerSessionIdentity["role"], phase: PeerSessionPhase): void {
+    if (this.options.identity.role !== role || this.phase !== phase) {
+      throw new PeerSessionError("invalid-state");
     }
-    return { type: kind, sdp: description.sdp };
-  }
-
-  private assertRole(role: PeerSessionIdentity["role"]): void {
-    if (this.identity.role !== role) throw new PeerSessionError("invalid-state");
-  }
-
-  private assertPhase(phase: PeerSessionPhase): void {
-    if (this.phase !== phase) throw new PeerSessionError("invalid-state");
   }
 
   private assertCurrent(generation: number): void {
@@ -661,14 +602,6 @@ export class PeerSession {
 
   private isCurrent(generation: number): boolean {
     return generation === this.generation && this.phase !== "closed" && this.phase !== "failed";
-  }
-
-  private failUnexpectedSignaling(error: unknown, generation: number): void {
-    if (this.isCurrent(generation)) this.fail("signaling-error");
-  }
-
-  private normalizeError(error: unknown): Error {
-    return error instanceof Error ? error : new PeerSessionError("invalid-state");
   }
 
   private fail(reason: PeerSessionFailure): void {
@@ -704,13 +637,10 @@ export class PeerSession {
     this.timers.clearTimeout(handle);
   }
 
-  private clearConnectTimer(): void {
+  private clearTransitionTimers(): void {
     this.clearTimer(this.connectTimer);
-    this.connectTimer = null;
-  }
-
-  private clearDisconnectTimer(): void {
     this.clearTimer(this.disconnectTimer);
+    this.connectTimer = null;
     this.disconnectTimer = null;
   }
 
@@ -737,15 +667,6 @@ export class PeerSession {
     this.peerConnection = null;
     channel?.close();
     peerConnection?.close();
-    this.snapshot = {
-      ...this.snapshot,
-      connectionState: null,
-      queuedFrames: 0,
-      queuedBytes: 0,
-    };
-  }
-
-  private byteLength(frame: string): number {
-    return textEncoder.encode(frame).byteLength;
+    this.snapshot = { ...this.snapshot, connectionState: null, queuedFrames: 0, queuedBytes: 0 };
   }
 }

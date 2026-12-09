@@ -3,6 +3,9 @@
 :root {
   --ink: var(--qin-hud-text);
   --deep: var(--qin-environment-background);
+  --qin-font-sans: ui-sans-serif, system-ui, sans-serif;
+  --qin-font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --qin-font-serif: ui-serif, Georgia, serif;
 }
 
 * {
@@ -150,7 +153,7 @@ a {
 
 .viewer-fallback {
   color: var(--qin-hud-text-muted);
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   inset: 50% auto auto 50%;
   margin: 0;
   position: absolute;
@@ -171,7 +174,7 @@ a {
 
 .viewer-corner-label span {
   color: var(--qin-hud-text-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 9px;
   letter-spacing: 0.18em;
 }
@@ -196,13 +199,17 @@ a {
   z-index: 4;
 }
 
-.viewer-stat {
+.viewer-stat,
+.viewer-control {
   backdrop-filter: blur(12px);
-  background: color-mix(in srgb, var(--qin-hud-surface) 88%, transparent);
   border: 1px solid var(--qin-hud-border);
   color: var(--qin-hud-text);
+}
+
+.viewer-stat {
+  background: color-mix(in srgb, var(--qin-hud-surface) 88%, transparent);
   flex: 1 1 250px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 10px;
   min-width: 0;
   padding: 10px 12px;
@@ -217,12 +224,9 @@ a {
 }
 
 .viewer-control {
-  backdrop-filter: blur(12px);
   background: color-mix(in srgb, var(--qin-hud-surface) 90%, transparent);
-  border: 1px solid var(--qin-hud-border);
-  color: var(--qin-hud-text);
   cursor: pointer;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 12px;
   min-width: 96px;
   padding: 10px 14px;
@@ -235,7 +239,10 @@ a {
   border-color: var(--qin-chalk);
 }
 
-.viewer-control:disabled {
+.viewer-control:disabled,
+.game-primary-action:disabled,
+.game-secondary-action:disabled,
+.game-action-bar button:disabled {
   cursor: not-allowed;
   opacity: 0.42;
 }
@@ -273,10 +280,14 @@ a {
   padding: 8px 11px;
 }
 
-.game-overlay {
+.game-overlay,
+.game-hud {
   inset: 0;
   pointer-events: none;
   position: absolute;
+}
+
+.game-overlay {
   z-index: 5;
 }
 
@@ -290,10 +301,21 @@ a {
 
 .game-kicker {
   color: var(--qin-fired-clay-light);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 10px;
   letter-spacing: 0.2em;
   margin: 0 0 16px;
+}
+
+.game-menu,
+.game-over-panel {
+  border: 2px solid var(--qin-aged-bronze);
+  left: 50%;
+  max-width: min(520px, calc(100% - 40px));
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 100%;
 }
 
 .game-menu {
@@ -305,20 +327,13 @@ a {
       var(--qin-hud-surface) 62%
     ),
     var(--qin-hud-surface);
-  border: 2px solid var(--qin-aged-bronze);
   box-shadow:
     inset 0 0 0 4px var(--qin-black-lacquer),
     inset 0 0 0 5px color-mix(in srgb, var(--qin-chalk) 18%, transparent),
     0 28px 90px color-mix(in srgb, var(--qin-black-lacquer) 82%, transparent);
-  left: 50%;
-  max-width: min(520px, calc(100% - 40px));
   max-height: calc(100% - 40px);
   overflow-y: auto;
   padding: clamp(28px, 5vw, 52px);
-  position: absolute;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  width: 100%;
 }
 
 .game-continue-action {
@@ -345,10 +360,7 @@ a {
   border: 1px solid transparent;
   color: var(--qin-hud-text-muted);
   cursor: pointer;
-  font:
-    600 12px/1 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 600 12px/1 var(--qin-font-sans);
   min-height: 44px;
 }
 
@@ -375,10 +387,7 @@ a {
 .online-match-setup h3,
 .computer-setup-heading h3 {
   color: var(--qin-chalk);
-  font:
-    500 20px/1.2 ui-serif,
-    Georgia,
-    serif;
+  font: 500 20px/1.2 var(--qin-font-serif);
   margin: 0 0 8px;
 }
 
@@ -387,10 +396,7 @@ a {
 .computer-setup-heading p,
 .computer-master-disclosure {
   color: var(--qin-hud-text-muted);
-  font:
-    11px/1.65 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 11px/1.65 var(--qin-font-sans);
   margin: 0 0 14px;
 }
 
@@ -423,38 +429,32 @@ a {
   padding: 12px;
 }
 
-.online-status-card > div {
+.online-status-card > div,
+.game-opponent-status > div {
   align-items: center;
   display: flex;
   justify-content: space-between;
 }
 
 .online-status-card span,
-.online-status-card small {
+.online-status-card small,
+.computer-die-result span,
+.computer-die-result small {
   color: var(--qin-hud-text-muted);
-  font:
-    9px/1.4 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 9px/1.4 var(--qin-font-mono);
 }
 
-.online-status-card strong {
+.online-status-card strong,
+.game-opponent-status strong {
   color: var(--qin-fired-clay-light);
-  font:
-    600 12px/1 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 600 12px/1 var(--qin-font-sans);
 }
 
 .online-status-card p,
 .online-status-card em,
 .online-progress {
   color: var(--qin-chalk);
-  font:
-    11px/1.5 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 11px/1.5 var(--qin-font-sans);
   margin: 0;
 }
 
@@ -468,12 +468,13 @@ a {
   margin-top: 4px;
 }
 
-.online-rematch-note {
+.online-rematch-note,
+.online-signal-qr figcaption {
   color: var(--qin-hud-text-muted);
-  font:
-    11px/1.5 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 11px/1.5 var(--qin-font-sans);
+}
+
+.online-rematch-note {
   width: 100%;
 }
 
@@ -499,32 +500,16 @@ a {
   max-width: min(280px, 100%);
 }
 
-.online-signal-qr figcaption {
-  color: var(--qin-hud-text-muted);
-  font:
-    11px/1.5 ui-sans-serif,
-    system-ui,
-    sans-serif;
-}
-
 .online-signal-block label {
   color: var(--qin-hud-text-muted);
-  font:
-    10px/1.4 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 10px/1.4 var(--qin-font-mono);
 }
 
 .online-signal-block textarea {
   background: color-mix(in srgb, var(--qin-black-lacquer) 82%, transparent);
   border: 1px solid var(--qin-hud-border);
   color: var(--qin-chalk);
-  font:
-    9px/1.45 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 9px/1.45 var(--qin-font-mono);
   max-height: 140px;
   min-height: 78px;
   padding: 9px;
@@ -550,11 +535,7 @@ a {
 .computer-setup-heading > div > span {
   color: var(--qin-fired-clay-light);
   display: block;
-  font:
-    9px/1.2 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 9px/1.2 var(--qin-font-mono);
   letter-spacing: 0.12em;
   margin-bottom: 7px;
 }
@@ -596,18 +577,12 @@ a {
 }
 
 .computer-difficulty strong {
-  font:
-    600 12px/1.2 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 600 12px/1.2 var(--qin-font-sans);
 }
 
 .computer-difficulty small {
   color: var(--qin-hud-text-muted);
-  font:
-    9px/1.45 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 9px/1.45 var(--qin-font-sans);
 }
 
 .computer-master-disclosure {
@@ -636,10 +611,7 @@ a {
   box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--qin-black-lacquer) 45%, transparent);
   color: var(--qin-chalk);
   display: flex;
-  font:
-    700 28px/1 ui-serif,
-    Georgia,
-    serif;
+  font: 700 28px/1 var(--qin-font-serif);
   justify-content: center;
 }
 
@@ -652,22 +624,9 @@ a {
   gap: 4px;
 }
 
-.computer-die-result span,
-.computer-die-result small {
-  color: var(--qin-hud-text-muted);
-  font:
-    9px/1.4 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-}
-
 .computer-die-result strong {
   color: var(--qin-chalk);
-  font:
-    600 18px/1.25 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 600 18px/1.25 var(--qin-font-sans);
 }
 
 .computer-setup-actions {
@@ -717,7 +676,7 @@ a {
 .game-over-panel > p:not(.game-kicker),
 .game-confirm-dialog p {
   color: var(--qin-hud-text);
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 14px;
   line-height: 1.75;
 }
@@ -725,7 +684,7 @@ a {
 .game-menu small {
   color: var(--qin-hud-text-muted);
   display: block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 9px;
   letter-spacing: 0.08em;
   margin-top: 16px;
@@ -746,15 +705,19 @@ a {
   border: 1px solid var(--qin-hud-border);
   color: var(--qin-hud-text);
   cursor: pointer;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 13px;
   min-height: 42px;
   padding: 10px 17px;
 }
 
+.game-primary-action,
+.game-danger-action {
+  border-color: var(--qin-faction-red-glow);
+}
+
 .game-primary-action {
   background: color-mix(in srgb, var(--qin-cinnabar) 64%, var(--qin-black-lacquer));
-  border-color: var(--qin-faction-red-glow);
 }
 
 .game-secondary-action,
@@ -765,7 +728,6 @@ a {
 
 .game-danger-action {
   background: color-mix(in srgb, var(--qin-cinnabar) 58%, var(--qin-black-lacquer));
-  border-color: var(--qin-faction-red-glow);
 }
 
 .game-primary-action:hover,
@@ -775,28 +737,15 @@ a {
   border-color: var(--qin-chalk);
 }
 
-.game-primary-action:disabled,
-.game-secondary-action:disabled,
-.game-action-bar button:disabled {
-  cursor: not-allowed;
-  opacity: 0.42;
-}
-
 .game-warning,
 .game-persistence-warning {
   background: color-mix(in srgb, var(--qin-cinnabar) 68%, var(--qin-black-lacquer));
   border: 1px solid var(--qin-faction-red-glow);
   color: var(--qin-chalk) !important;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 12px !important;
   line-height: 1.5 !important;
   padding: 10px 12px;
-}
-
-.game-hud {
-  inset: 0;
-  pointer-events: none;
-  position: absolute;
 }
 
 .game-turn-card,
@@ -818,46 +767,22 @@ a {
   width: 190px;
 }
 
-.game-opponent-status > div {
-  align-items: center;
-  display: flex;
-  justify-content: space-between;
-}
-
 .game-opponent-status span,
 .game-opponent-status small {
   color: var(--qin-hud-text-muted);
-  font:
-    9px/1.35 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 9px/1.35 var(--qin-font-mono);
   letter-spacing: 0.05em;
-}
-
-.game-opponent-status strong {
-  color: var(--qin-fired-clay-light);
-  font:
-    600 12px/1 ui-sans-serif,
-    system-ui,
-    sans-serif;
 }
 
 .game-opponent-status p {
   color: var(--qin-chalk);
-  font:
-    11px/1.45 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 11px/1.45 var(--qin-font-sans);
   margin: 0;
 }
 
 .game-opponent-status em {
   color: var(--qin-state-check);
-  font:
-    normal 9px/1.4 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: normal 9px/1.4 var(--qin-font-sans);
 }
 
 .game-hud:has(.game-opponent-status) + .game-keyboard-control {
@@ -893,7 +818,7 @@ a {
 .game-turn-card small,
 .game-history-heading span {
   color: var(--qin-hud-text-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 9px;
   letter-spacing: 0.08em;
 }
@@ -935,11 +860,7 @@ a {
 
 .game-history-heading strong {
   color: var(--qin-chalk);
-  font:
-    600 12px/1 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 600 12px/1 var(--qin-font-mono);
   margin-left: auto;
 }
 
@@ -948,10 +869,7 @@ a {
   border: 1px solid color-mix(in srgb, var(--qin-hud-border) 72%, transparent);
   color: var(--qin-hud-text);
   cursor: pointer;
-  font:
-    10px/1 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 10px/1 var(--qin-font-sans);
   min-height: 28px;
   padding: 5px 8px;
 }
@@ -988,19 +906,12 @@ a {
 
 .game-capture-ledger small {
   color: var(--qin-hud-text-muted);
-  font:
-    8px/1.2 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
+  font: 8px/1.2 var(--qin-font-mono);
 }
 
 .game-capture-ledger strong {
   color: var(--qin-chalk);
-  font:
-    600 11px/1.25 ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font: 600 11px/1.25 var(--qin-font-sans);
   min-height: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1009,7 +920,7 @@ a {
 
 .game-history > p {
   color: var(--qin-hud-text-muted);
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 12px;
   margin: 18px 0 5px;
 }
@@ -1039,7 +950,7 @@ a {
   align-items: center;
   border-top: 1px solid color-mix(in srgb, var(--qin-hud-border) 30%, transparent);
   display: grid;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 10px;
   gap: 7px;
   grid-template-columns: 22px 1fr auto;
@@ -1059,7 +970,7 @@ a {
 
 .game-history li > span:first-child {
   color: var(--qin-fired-clay-light);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
 }
 
 .game-history em {
@@ -1128,14 +1039,14 @@ a {
 .game-keyboard-control span,
 .game-keyboard-control small {
   color: var(--qin-hud-text-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 9px;
   letter-spacing: 0.06em;
 }
 
 .game-keyboard-control strong {
   color: var(--qin-chalk);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--qin-font-mono);
   font-size: 13px;
   text-transform: uppercase;
 }
@@ -1176,7 +1087,7 @@ a {
 .game-settings label {
   color: var(--qin-hud-text);
   display: grid;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--qin-font-sans);
   font-size: 12px;
   gap: 7px;
 }
@@ -1215,14 +1126,7 @@ a {
 .game-over-panel {
   backdrop-filter: blur(18px);
   background: color-mix(in srgb, var(--qin-hud-surface) 96%, transparent);
-  border: 2px solid var(--qin-aged-bronze);
-  left: 50%;
-  max-width: min(520px, calc(100% - 40px));
   padding: 30px;
-  position: absolute;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  width: 100%;
 }
 
 .game-dialog-backdrop {
@@ -1256,7 +1160,8 @@ a {
     min-height: 600px;
   }
 
-  .viewer-stat {
+  .viewer-stat,
+  .game-keyboard-control small {
     display: none;
   }
 
@@ -1282,13 +1187,17 @@ a {
     min-height: 36px;
   }
 
-  .game-turn-card {
+  .game-turn-card,
+  .game-opponent-status,
+  .game-keyboard-control {
     left: 18px;
+  }
+
+  .game-turn-card {
     top: 18px;
   }
 
   .game-opponent-status {
-    left: 18px;
     top: 91px;
     width: 168px;
   }
@@ -1298,12 +1207,7 @@ a {
   }
 
   .game-keyboard-control {
-    left: 18px;
     top: 100px;
-  }
-
-  .game-keyboard-control small {
-    display: none;
   }
 
   .game-history {
@@ -1432,7 +1336,8 @@ a {
   }
 
   .game-keyboard-control:not(:focus-within) button > span:not(.game-keyboard-control__icon),
-  .game-keyboard-control:not(:focus-within) button > strong {
+  .game-keyboard-control:not(:focus-within) button > strong,
+  .game-keyboard-control:focus-within .game-keyboard-control__icon {
     display: none;
   }
 
@@ -1446,10 +1351,6 @@ a {
   .game-keyboard-control:focus-within button {
     padding: 8px 11px;
     width: 126px;
-  }
-
-  .game-keyboard-control:focus-within .game-keyboard-control__icon {
-    display: none;
   }
 }
 
