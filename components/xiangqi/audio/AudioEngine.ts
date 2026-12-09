@@ -124,7 +124,6 @@ type DocumentVisibility = Readonly<{
 export type AudioEngineState = "locked" | "running" | "muted";
 type AudioPackState = "unrequested" | "loading" | "ready" | "unavailable";
 type MusicMode = "authored" | "synth";
-
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 type DeadlineHandle = ReturnType<typeof setTimeout> | number;
 
@@ -141,14 +140,32 @@ export type AudioEngineOptions = Readonly<{
   utteranceFactory?: (text: string) => SpeechSynthesisUtterance;
 }>;
 
-const BUS_BY_PREFIX: Readonly<Record<string, AudioBus>> = Object.freeze({
+const TAU = Math.PI * 2;
+const BUS_NAMES: readonly AudioBus[] = ["music", "ambient", "voice", "sfx", "ui"];
+const BUS_BY_PREFIX: Readonly<Record<string, AudioBus>> = {
   ambient: "ambient",
   music: "music",
   system: "sfx",
   ui: "ui",
-});
+};
+const ROLE_BASE_HZ: Readonly<Record<string, number>> = {
+  marshal: 150,
+  advisor: 330,
+  elephant: 72,
+  chariot: 105,
+  horse: 205,
+  cannon: 235,
+  soldier: 180,
+};
+const SOURCE_KINDS: readonly ActiveSourceKind[] = [
+  "ambient",
+  "authored-music",
+  "authored-transient",
+  "synth-music",
+  "synth-transient",
+];
 
-function contextFactory(options?: AudioContextOptions): AudioContextLike {
+function defaultContextFactory(options?: AudioContextOptions): AudioContextLike {
   const Constructor =
     window.AudioContext ??
     (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -156,20 +173,12 @@ function contextFactory(options?: AudioContextOptions): AudioContextLike {
   return new Constructor(options) as unknown as AudioContextLike;
 }
 
-function cueBus(cue: AudioCueId): AudioBus {
-  return BUS_BY_PREFIX[cue.split(".")[0]!] ?? "sfx";
-}
-
-function clamp01(value: number) {
-  return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
-}
+const cueBus = (cue: AudioCueId): AudioBus => BUS_BY_PREFIX[cue.split(".")[0]!] ?? "sfx";
+const clamp01 = (value: number) => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
 
 function cueHash(value: string) {
   let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
+  for (let i = 0; i < value.length; i += 1) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
   return hash >>> 0;
 }
 
@@ -182,11 +191,8 @@ function seededNoise(seed: number) {
 }
 
 function yieldAudioTask() {
-  const scheduler = (
-    globalThis as typeof globalThis & {
-      scheduler?: { yield(): Promise<void> };
-    }
-  ).scheduler;
+  const scheduler = (globalThis as typeof globalThis & { scheduler?: { yield(): Promise<void> } })
+    .scheduler;
   return scheduler?.yield() ?? new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
@@ -195,31 +201,29 @@ async function fillLoop(
   cue: "music.fortress" | "ambient.fortress",
   cancelled: () => boolean,
 ) {
-  const sampleRate = buffer.sampleRate;
+  const { sampleRate } = buffer;
   const random = seededNoise(cueHash(cue));
-  for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
-    const data = buffer.getChannelData(channel);
+  const scale = [0, 3, 5, 7, 10, 7, 5, 3];
+  for (let ch = 0; ch < buffer.numberOfChannels; ch += 1) {
+    const data = buffer.getChannelData(ch);
     let wind = 0;
-    for (let sample = 0; sample < data.length; sample += 1) {
-      if (sample % 16_384 === 0) {
+    for (let i = 0; i < data.length; i += 1) {
+      if (i % 16_384 === 0) {
         await yieldAudioTask();
         if (cancelled()) return false;
       }
-      const time = sample / sampleRate;
+      const t = i / sampleRate;
       if (cue === "music.fortress") {
-        const phrase = Math.floor(time * 1.5) % 8;
-        const pentatonic = [0, 3, 5, 7, 10, 7, 5, 3][phrase]!;
-        const frequency = 82.41 * 2 ** (pentatonic / 12);
-        const breath = 0.58 + 0.42 * Math.sin(Math.PI * ((time * 1.5) % 1));
-        data[sample] =
-          (Math.sin(Math.PI * 2 * frequency * time) * 0.055 +
-            Math.sin(Math.PI * 2 * frequency * 0.5 * time + channel * 0.4) * 0.035 +
-            Math.sin(Math.PI * 2 * 41.2 * time) * 0.025) *
+        const freq = 82.41 * 2 ** (scale[Math.floor(t * 1.5) % 8]! / 12);
+        const breath = 0.58 + 0.42 * Math.sin(Math.PI * ((t * 1.5) % 1));
+        data[i] =
+          (Math.sin(TAU * freq * t) * 0.055 +
+            Math.sin(TAU * freq * 0.5 * t + ch * 0.4) * 0.035 +
+            Math.sin(TAU * 41.2 * t) * 0.025) *
           breath;
       } else {
         wind = wind * 0.993 + random() * 0.007;
-        const firePulse = Math.max(0, Math.sin(time * 13.7 + channel * 1.3)) ** 18;
-        data[sample] = wind * 0.16 + firePulse * random() * 0.06;
+        data[i] = wind * 0.16 + Math.max(0, Math.sin(t * 13.7 + ch * 1.3)) ** 18 * random() * 0.06;
       }
     }
   }
@@ -235,92 +239,67 @@ function cueDuration(cue: AudioCueId) {
   if (cue.startsWith("system.")) return 0.75;
   if (cue.endsWith(".move")) return 0.24;
   if (cue.endsWith(".release")) return cue.startsWith("cannon.") ? 0.46 : 0.42;
-  if (cue.endsWith(".impact")) return 0.48;
-  return 0.7;
+  return cue.endsWith(".impact") ? 0.48 : 0.7;
 }
 
 function fillCue(buffer: AudioBuffer, cue: AudioCueId) {
   const data = buffer.getChannelData(0);
   const random = seededNoise(cueHash(cue));
-  const roleIndex = [
-    "marshal",
-    "advisor",
-    "elephant",
-    "chariot",
-    "horse",
-    "cannon",
-    "soldier",
-  ].findIndex((role) => cue.startsWith(role));
-  const base = roleIndex < 0 ? 220 : [150, 330, 72, 105, 205, 235, 180][roleIndex]!;
-  const kind = cue.split(".")[1]!;
-  for (let sample = 0; sample < data.length; sample += 1) {
-    const time = sample / buffer.sampleRate;
-    const phase = sample / data.length;
-    const attack = Math.min(1, phase * 18);
-    const envelope = attack * (1 - phase) ** (kind === "fracture" ? 1.3 : 2.2);
+  const [prefix, kind] = cue.split(".") as [string, string];
+  const base = ROLE_BASE_HZ[prefix] ?? 220;
+  for (let i = 0; i < data.length; i += 1) {
+    const t = i / buffer.sampleRate;
+    const phase = i / data.length;
+    const env = Math.min(1, phase * 18) * (1 - phase) ** (kind === "fracture" ? 1.3 : 2.2);
     let value: number;
-    if (cue.startsWith("ui.")) {
-      const invalid = cue === "ui.invalid";
-      value = Math.sin(Math.PI * 2 * (invalid ? 145 : 520) * time) * envelope * 0.2;
-    } else if (cue.startsWith("system.")) {
+    if (prefix === "ui") {
+      value = Math.sin(TAU * (cue === "ui.invalid" ? 145 : 520) * t) * env * 0.2;
+    } else if (prefix === "system") {
       if (cue === "system.capture") {
-        const clayBody = Math.sin(Math.PI * 2 * (118 - phase * 32) * time) * 0.32;
-        value = (clayBody + random() * Math.exp(-phase * 12) * 0.58) * envelope;
+        value =
+          (Math.sin(TAU * (118 - phase * 32) * t) * 0.32 +
+            random() * Math.exp(-phase * 12) * 0.58) *
+          env;
       } else if (cue === "system.draw") {
-        const balanced =
-          Math.sin(Math.PI * 2 * 174 * time) + Math.sin(Math.PI * 2 * 232 * time) * 0.72;
-        value = balanced * envelope * 0.13;
+        value = (Math.sin(TAU * 174 * t) + Math.sin(TAU * 232 * t) * 0.72) * env * 0.13;
       } else {
         const rising = cue !== "system.defeat";
-        const frequency = (rising ? 185 : 150) * 2 ** ((rising ? phase : -phase) * 0.8);
-        value =
-          (Math.sin(Math.PI * 2 * frequency * time) +
-            Math.sin(Math.PI * 4 * frequency * time) * 0.35) *
-          envelope *
-          0.16;
+        const freq = (rising ? 185 : 150) * 2 ** ((rising ? phase : -phase) * 0.8);
+        value = (Math.sin(TAU * freq * t) + Math.sin(TAU * 2 * freq * t) * 0.35) * env * 0.16;
       }
     } else if (kind === "move") {
-      value =
-        (Math.sin(Math.PI * 2 * base * 0.45 * time) * 0.5 + random() * 0.22) * envelope * 0.22;
+      value = (Math.sin(TAU * base * 0.45 * t) * 0.5 + random() * 0.22) * env * 0.22;
     } else if (kind === "release") {
-      const sweep = base * (cue.startsWith("cannon.") ? 1.4 + phase * 1.2 : 1.35 - phase * 0.55);
-      const tensionSnap = cue.startsWith("cannon.")
-        ? Math.exp(-phase * 15) * Math.sin(Math.PI * 2 * 760 * time)
-        : 0;
-      value =
-        (Math.sin(Math.PI * 2 * sweep * time) * 0.68 + tensionSnap * 0.65 + random() * 0.18) *
-        envelope *
-        0.25;
+      const isCannon = prefix === "cannon";
+      const sweep = base * (isCannon ? 1.4 + phase * 1.2 : 1.35 - phase * 0.55);
+      const snap = isCannon ? Math.exp(-phase * 15) * Math.sin(TAU * 760 * t) * 0.65 : 0;
+      value = (Math.sin(TAU * sweep * t) * 0.68 + snap + random() * 0.18) * env * 0.25;
     } else if (kind === "impact") {
-      value =
-        (Math.sin(Math.PI * 2 * base * 0.42 * time) * 0.75 + random() * 0.55) * envelope * 0.3;
+      value = (Math.sin(TAU * base * 0.42 * t) * 0.75 + random() * 0.55) * env * 0.3;
     } else {
-      value = (random() * 0.7 + Math.sin(Math.PI * 2 * base * 0.3 * time) * 0.3) * envelope * 0.22;
+      value = (random() * 0.7 + Math.sin(TAU * base * 0.3 * t) * 0.3) * env * 0.22;
     }
-    data[sample] = Math.max(-0.9, Math.min(0.9, value));
+    data[i] = Math.max(-0.9, Math.min(0.9, value));
   }
 }
 
-const SOURCE_KINDS: readonly ActiveSourceKind[] = [
-  "ambient",
-  "authored-music",
-  "authored-transient",
-  "synth-music",
-  "synth-transient",
-];
-
-function emptySourceKindCounts() {
-  return Object.fromEntries(SOURCE_KINDS.map((kind) => [kind, 0])) as Record<
-    ActiveSourceKind,
-    number
-  >;
-}
+const emptySourceKindCounts = () =>
+  Object.fromEntries(SOURCE_KINDS.map((kind) => [kind, 0])) as Record<ActiveSourceKind, number>;
 
 function buffersByteSize(buffers: Iterable<AudioBuffer>) {
-  const unique = new Set(buffers);
   let total = 0;
-  for (const buffer of unique) total += decodedAudioBytes(buffer);
+  for (const buffer of new Set(buffers)) total += decodedAudioBytes(buffer);
   return total;
+}
+
+function disconnectNodes(nodes: Iterable<AudioNodeLike | undefined>) {
+  for (const node of nodes) {
+    try {
+      node?.disconnect();
+    } catch {
+      /* Best-effort Web Audio cleanup. */
+    }
+  }
 }
 
 /** One application-wide Web Audio graph with an optional, atomically loaded authored pack. */
@@ -389,35 +368,35 @@ export class AudioEngine {
   private voiceCount = 0;
 
   constructor(options: AudioEngineOptions = {}) {
-    this.contextFactory = options.contextFactory ?? contextFactory;
+    this.contextFactory = options.contextFactory ?? defaultContextFactory;
     this.maxVoicesPerCue = Math.max(1, options.maxVoicesPerCue ?? 4);
     this.musicElementFactory =
-      options.musicElementFactory === undefined
-        ? typeof Audio === "undefined"
+      options.musicElementFactory !== undefined
+        ? options.musicElementFactory
+        : typeof Audio === "undefined"
           ? null
-          : () => new Audio()
-        : options.musicElementFactory;
+          : () => new Audio();
     this.baseUrl =
       options.baseUrl ??
       (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env?.BASE_URL ??
       "/";
     this.fetcher =
-      options.fetcher === undefined
-        ? typeof window !== "undefined" && typeof fetch === "function"
+      options.fetcher !== undefined
+        ? options.fetcher
+        : typeof window !== "undefined" && typeof fetch === "function"
           ? fetch.bind(globalThis)
-          : null
-        : options.fetcher;
+          : null;
     this.packDeadlineMs = Math.max(1, options.packDeadlineMs ?? 30_000);
     this.scheduleDeadline =
       options.scheduleDeadline ?? ((callback, delayMs) => setTimeout(callback, delayMs));
     this.clearDeadline =
       options.clearDeadline ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.speech =
-      options.speech === undefined
-        ? typeof speechSynthesis === "undefined"
+      options.speech !== undefined
+        ? options.speech
+        : typeof speechSynthesis === "undefined"
           ? null
-          : speechSynthesis
-        : options.speech;
+          : speechSynthesis;
     this.utteranceFactory =
       options.utteranceFactory ??
       (typeof SpeechSynthesisUtterance === "undefined"
@@ -426,9 +405,7 @@ export class AudioEngine {
   }
 
   get state(): AudioEngineState {
-    if (this.muted && !this.disposed) return "muted";
-    if (!this.unlocked) return "locked";
-    return "running";
+    return this.muted && !this.disposed ? "muted" : this.unlocked ? "running" : "locked";
   }
 
   async unlock() {
@@ -451,7 +428,7 @@ export class AudioEngine {
             this.failPack(this.packGeneration),
           );
         } catch {
-          // Native media is optional; preserve direct Web Audio fallback.
+          // Optional native media primer.
         }
       }
       const music = this.primingMusic;
@@ -462,8 +439,9 @@ export class AudioEngine {
           this.disposed ||
           this.isSilent() ||
           !this.foregroundVisible
-        )
+        ) {
           return;
+        }
       }
     }
     if (!this.context) {
@@ -476,18 +454,15 @@ export class AudioEngine {
       this.createStreamingMusic(this.context);
     }
     const contextGeneration = this.contextGeneration;
-    const resumed = await this.enqueueContextOperation(contextGeneration, async (context) => {
-      if (this.isSilent() || !this.foregroundVisible) return false;
-      if (context.state !== "running") await context.resume();
-      return context.state === "running";
-    });
+    const resumed = await this.resumeContext(contextGeneration);
     if (
       !resumed ||
       this.disposed ||
       this.isSilent() ||
       contextGeneration !== this.contextGeneration
-    )
+    ) {
       return;
+    }
     if (!this.unlocked) {
       this.unlocked = true;
       this.foregroundEligible = this.computeForegroundEligibility();
@@ -512,9 +487,7 @@ export class AudioEngine {
     this.applyMix();
     if (wasSilent !== this.isSilent()) this.syncPlayback();
     for (const entry of [...this.active]) {
-      if (!entry.source.loop || this.mix[cueBus(entry.cue)] > 0) continue;
-      this.stopEntry(entry);
-      this.cleanupEntry(entry);
+      if (entry.source.loop && this.mix[cueBus(entry.cue)] === 0) this.stopAndCleanup(entry);
     }
     if (this.mix.music === 0) {
       this.streamedMusic?.music.pause();
@@ -542,10 +515,7 @@ export class AudioEngine {
       this.stopTransients();
       this.disposePrimingMusic();
       this.streamedMusic?.music.pause();
-      void this.enqueueContextOperation(this.contextGeneration, async (context) => {
-        if (context.state === "running") await context.suspend();
-        return false;
-      });
+      void this.suspendContext();
     } else if (this.unlockRequested) {
       void this.unlock().catch(() => undefined);
     }
@@ -559,8 +529,7 @@ export class AudioEngine {
     if (cue in AUTHORED_ASSET_BY_TRANSIENT) {
       return this.playTransient(cue as AudioTransientCueId, options);
     }
-    if (!this.isTransientEligible()) return false;
-    return this.playInternal(cue, false, options.position);
+    return this.isTransientEligible() && this.playInternal(cue, false, options.position);
   }
 
   playTransient(
@@ -568,8 +537,10 @@ export class AudioEngine {
     options: { position?: readonly [number, number, number] } = {},
   ) {
     if (!this.isTransientEligible()) return false;
-    const authoredId = AUTHORED_ASSET_BY_TRANSIENT[cue];
-    const authoredBuffer = this.packState === "ready" ? this.authoredBuffers.get(authoredId) : null;
+    const authoredBuffer =
+      this.packState === "ready"
+        ? this.authoredBuffers.get(AUTHORED_ASSET_BY_TRANSIENT[cue])
+        : null;
     if (!authoredBuffer) return this.playInternal(cue, false, options.position);
     const authored = this.startSource(authoredBuffer, {
       bus: "sfx",
@@ -590,8 +561,9 @@ export class AudioEngine {
       !this.speech ||
       !this.utteranceFactory ||
       this.voiceCount >= 2
-    )
+    ) {
       return false;
+    }
     const utterance = this.utteranceFactory(text);
     utterance.lang = "zh-CN";
     utterance.pitch = 0.82;
@@ -614,14 +586,13 @@ export class AudioEngine {
   ) {
     const context = this.context;
     if (!context || !this.unlocked) return;
-    const listener = context.listener;
-    const at = context.currentTime;
+    const { listener, currentTime: at } = context;
     if (listener.positionX && listener.positionY && listener.positionZ) {
       listener.positionX.setValueAtTime(position[0], at);
       listener.positionY.setValueAtTime(position[1], at);
       listener.positionZ.setValueAtTime(position[2], at);
     } else {
-      listener.setPosition?.(position[0], position[1], position[2]);
+      listener.setPosition?.(...position);
     }
     if (
       listener.forwardX &&
@@ -638,7 +609,7 @@ export class AudioEngine {
       listener.upY.setValueAtTime(up[1], at);
       listener.upZ.setValueAtTime(up[2], at);
     } else {
-      listener.setOrientation?.(forward[0], forward[1], forward[2], up[0], up[1], up[2]);
+      listener.setOrientation?.(...forward, ...up);
     }
   }
 
@@ -655,37 +626,30 @@ export class AudioEngine {
         this.stopTransients();
         this.primingMusic?.pause();
         this.streamedMusic?.music.pause();
-        const contextGeneration = this.contextGeneration;
-        void this.enqueueContextOperation(contextGeneration, async (context) => {
-          if (context.state === "running") await context.suspend();
-          return false;
-        });
-      } else {
-        this.foregroundVisible = true;
-        this.foregroundEligible = false;
-        if (this.isSilent()) return;
-        if (this.primingMusic || (!this.context && this.unlockRequested)) {
-          void this.unlock().catch(() => undefined);
+        void this.suspendContext();
+        return;
+      }
+      this.foregroundVisible = true;
+      this.foregroundEligible = false;
+      if (this.isSilent()) return;
+      if (this.primingMusic || (!this.context && this.unlockRequested)) {
+        void this.unlock().catch(() => undefined);
+        return;
+      }
+      const contextGeneration = this.contextGeneration;
+      void this.resumeContext(contextGeneration).then((running) => {
+        if (
+          !running ||
+          contextGeneration !== this.contextGeneration ||
+          !this.foregroundVisible ||
+          this.disposed
+        ) {
           return;
         }
-        const contextGeneration = this.contextGeneration;
-        void this.enqueueContextOperation(contextGeneration, async (context) => {
-          if (this.isSilent() || !this.foregroundVisible) return false;
-          if (context.state !== "running") await context.resume();
-          return context.state === "running";
-        }).then((running) => {
-          if (
-            !running ||
-            contextGeneration !== this.contextGeneration ||
-            !this.foregroundVisible ||
-            this.disposed
-          )
-            return;
-          this.foregroundEligible = this.computeForegroundEligibility();
-          this.prepareLoops();
-          this.maybeStartAuthoredMusic();
-        });
-      }
+        this.foregroundEligible = this.computeForegroundEligibility();
+        this.prepareLoops();
+        this.maybeStartAuthoredMusic();
+      });
     };
     documentLike.addEventListener("visibilitychange", handleVisibility);
     const detach = () => {
@@ -743,9 +707,7 @@ export class AudioEngine {
   }
 
   dispose() {
-    if (this.disposePromise) return this.disposePromise;
-    this.disposePromise = this.performDispose();
-    return this.disposePromise;
+    return (this.disposePromise ??= this.performDispose());
   }
 
   private async performDispose() {
@@ -764,8 +726,7 @@ export class AudioEngine {
     await this.contextQueue.catch(() => undefined);
     for (const entry of [...this.active]) {
       entry.source.onended = null;
-      this.stopEntry(entry);
-      this.cleanupEntry(entry);
+      this.stopAndCleanup(entry);
     }
     this.active.clear();
     this.activeByCue.clear();
@@ -775,13 +736,7 @@ export class AudioEngine {
     this.manifest = null;
     this.synthMusic = null;
     this.authoredMusic = null;
-    Object.values(this.buses).forEach((node) => {
-      try {
-        node?.disconnect();
-      } catch {
-        /* Best-effort Web Audio cleanup. */
-      }
-    });
+    disconnectNodes(Object.values(this.buses));
     this.buses = {};
     const context = this.context;
     this.context = null;
@@ -795,11 +750,24 @@ export class AudioEngine {
     const master = context.createGain();
     master.connect(context.destination);
     this.buses.master = master;
-    (["music", "ambient", "voice", "sfx", "ui"] as const).forEach((name) => {
+    for (const name of BUS_NAMES) {
       const bus = context.createGain();
       bus.connect(master);
       this.buses[name] = bus;
-    });
+    }
+  }
+
+  private isPlayingEntry(entry: ActiveSource | null) {
+    return Boolean(entry && this.active.has(entry) && !entry.stopRequested);
+  }
+
+  private checkDecodedBudget() {
+    if (
+      (this.packState === "loading" || this.packState === "ready") &&
+      this.totalDecodedBytes() > ENGINE_DECODED_BUDGET_BYTES
+    ) {
+      this.failPack(this.packGeneration);
+    }
   }
 
   private prepareLoops() {
@@ -811,13 +779,12 @@ export class AudioEngine {
     if (
       (this.mix.ambient === 0 || this.activeByCue.get("ambient.fortress")) &&
       (this.mix.music === 0 ||
-        (this.synthMusic && this.active.has(this.synthMusic) && !this.synthMusic.stopRequested) ||
-        (this.authoredMusic &&
-          this.active.has(this.authoredMusic) &&
-          !this.authoredMusic.stopRequested) ||
+        this.isPlayingEntry(this.synthMusic) ||
+        this.isPlayingEntry(this.authoredMusic) ||
         this.streamedMusic?.started)
-    )
+    ) {
       return;
+    }
     const context = this.context!;
     const cancelled = () => !this.computeForegroundEligibility() || this.context !== context;
     this.preparingLoops = (async () => {
@@ -837,12 +804,7 @@ export class AudioEngine {
           );
           if (!(await fillLoop(buffer, cue, cueCancelled))) continue;
           this.buffers.set(cue, buffer);
-          if (
-            (this.packState === "loading" || this.packState === "ready") &&
-            this.totalDecodedBytes() > ENGINE_DECODED_BUDGET_BYTES
-          ) {
-            this.failPack(this.packGeneration);
-          }
+          this.checkDecodedBudget();
         }
       }
       if (cancelled()) return;
@@ -878,7 +840,6 @@ export class AudioEngine {
       gain.connect(this.buses.music!);
       this.streamedMusic = { music, node, gain, started: false, pending: false };
     } catch {
-      // Web Audio buffers remain the fallback when native media playback is unavailable.
       music.dispose();
       node?.disconnect();
       gain?.disconnect();
@@ -891,11 +852,17 @@ export class AudioEngine {
     this.primingMusic = null;
   }
 
+  private rampGain(gain: GainNodeLike, from: number, to: number, start: number, end: number) {
+    gain.gain.setValueAtTime(from, start);
+    gain.gain.linearRampToValueAtTime(to, end);
+  }
+
   private startStreamingMusic() {
     const entry = this.streamedMusic;
     const context = this.context;
-    if (!entry || !context || entry.pending || (entry.started && !entry.music.element.paused))
+    if (!entry || !context || entry.pending || (entry.started && !entry.music.element.paused)) {
       return;
+    }
     entry.pending = true;
     if (!entry.started) this.sourceStartAttemptsByKind["authored-music"] += 1;
     void entry.music
@@ -906,8 +873,7 @@ export class AudioEngine {
           entry.music.pause();
           return;
         }
-        if (entry.music.element.paused) return;
-        if (entry.started) return;
+        if (entry.music.element.paused || entry.started) return;
         entry.started = true;
         this.sourceStarts += 1;
         this.sourceStartsByKind["authored-music"] += 1;
@@ -918,13 +884,10 @@ export class AudioEngine {
         this.musicMode = "authored";
         this.buffers.delete("music.fortress");
         const now = context.currentTime;
-        entry.gain.gain.setValueAtTime(0, now);
-        entry.gain.gain.linearRampToValueAtTime(1, now + 1);
-        const synth = this.synthMusic;
-        if (synth) {
-          synth.gain.gain.setValueAtTime(1, now);
-          synth.gain.gain.linearRampToValueAtTime(0, now + 1);
-          this.stopEntry(synth, now + 1);
+        this.rampGain(entry.gain, 0, 1, now, now + 1);
+        if (this.synthMusic) {
+          this.rampGain(this.synthMusic.gain, 1, 0, now, now + 1);
+          this.stopEntry(this.synthMusic, now + 1);
         }
       })
       .catch(() => {
@@ -965,15 +928,10 @@ export class AudioEngine {
   }
 
   private applyMix() {
-    const context = this.context;
-    if (!context) return;
-    const at = context.currentTime;
+    if (!this.context) return;
+    const at = this.context.currentTime;
     this.buses.master?.gain.setValueAtTime(this.muted ? 0 : this.mix.master, at);
-    this.buses.music?.gain.setValueAtTime(this.mix.music, at);
-    this.buses.ambient?.gain.setValueAtTime(this.mix.ambient, at);
-    this.buses.voice?.gain.setValueAtTime(this.mix.voice, at);
-    this.buses.sfx?.gain.setValueAtTime(this.mix.sfx, at);
-    this.buses.ui?.gain.setValueAtTime(this.mix.ui, at);
+    for (const name of BUS_NAMES) this.buses[name]?.gain.setValueAtTime(this.mix[name], at);
   }
 
   private computeForegroundEligibility() {
@@ -984,6 +942,21 @@ export class AudioEngine {
       this.foregroundVisible &&
       this.context?.state === "running",
     );
+  }
+
+  private suspendContext() {
+    return this.enqueueContextOperation(this.contextGeneration, async (context) => {
+      if (context.state === "running") await context.suspend();
+      return false;
+    });
+  }
+
+  private resumeContext(contextGeneration: number) {
+    return this.enqueueContextOperation(contextGeneration, async (context) => {
+      if (this.isSilent() || !this.foregroundVisible) return false;
+      if (context.state !== "running") await context.resume();
+      return context.state === "running";
+    });
   }
 
   private enqueueContextOperation(
@@ -998,8 +971,9 @@ export class AudioEngine {
         this.disposed ||
         contextGeneration !== this.contextGeneration ||
         context.state === "closed"
-      )
+      ) {
         return;
+      }
       result = await operation(context);
     });
     this.contextQueue = run.catch(() => undefined);
@@ -1023,12 +997,7 @@ export class AudioEngine {
     );
     fillCue(buffer, cue);
     this.buffers.set(cue, buffer);
-    if (
-      (this.packState === "loading" || this.packState === "ready") &&
-      this.totalDecodedBytes() > ENGINE_DECODED_BUDGET_BYTES
-    ) {
-      this.failPack(this.packGeneration);
-    }
+    this.checkDecodedBudget();
     return buffer;
   }
 
@@ -1037,8 +1006,12 @@ export class AudioEngine {
     loop: boolean,
     position?: readonly [number, number, number],
   ) {
-    if (!this.computeForegroundEligibility() || (loop && this.mix[cueBus(cue)] === 0)) return false;
-    if (loop && !this.buffers.has(cue)) return false;
+    if (
+      !this.computeForegroundEligibility() ||
+      (loop && (this.mix[cueBus(cue)] === 0 || !this.buffers.has(cue)))
+    ) {
+      return false;
+    }
     const kind: ActiveSourceKind =
       cue === "music.fortress"
         ? "synth-music"
@@ -1057,8 +1030,7 @@ export class AudioEngine {
   }
 
   private startSynthMusic(initialGain: number) {
-    if (this.synthMusic && this.active.has(this.synthMusic) && !this.synthMusic.stopRequested)
-      return this.synthMusic;
+    if (this.isPlayingEntry(this.synthMusic)) return this.synthMusic;
     const context = this.context;
     if (!context || !this.buffers.has("music.fortress")) return null;
     const entry = this.startSource(this.getBuffer("music.fortress"), {
@@ -1089,8 +1061,9 @@ export class AudioEngine {
       !busNode ||
       !this.computeForegroundEligibility() ||
       (loop && this.mix[bus] === 0)
-    )
+    ) {
       return null;
+    }
     const activeCount = this.activeByCue.get(cue) ?? 0;
     if (!loop && activeCount >= this.maxVoicesPerCue) return null;
 
@@ -1153,13 +1126,7 @@ export class AudioEngine {
     this.activeByCue.set(entry.cue, Math.max(0, (this.activeByCue.get(entry.cue) ?? 1) - 1));
     if (this.synthMusic === entry) this.synthMusic = null;
     if (this.authoredMusic === entry) this.authoredMusic = null;
-    entry.nodes.forEach((node) => {
-      try {
-        node.disconnect();
-      } catch {
-        /* Browser may already have disconnected it. */
-      }
-    });
+    disconnectNodes(entry.nodes);
   }
 
   private stopEntry(entry: ActiveSource, when?: number) {
@@ -1177,11 +1144,16 @@ export class AudioEngine {
     }
   }
 
+  private stopAndCleanup(entry: ActiveSource) {
+    this.stopEntry(entry);
+    this.cleanupEntry(entry);
+  }
+
   private stopTransients() {
     for (const entry of [...this.active]) {
-      if (entry.kind !== "authored-transient" && entry.kind !== "synth-transient") continue;
-      this.stopEntry(entry);
-      this.cleanupEntry(entry);
+      if (entry.kind === "authored-transient" || entry.kind === "synth-transient") {
+        this.stopAndCleanup(entry);
+      }
     }
   }
 
@@ -1224,9 +1196,10 @@ export class AudioEngine {
         asset.mimeType,
         signal,
       );
-      if (encoded.byteLength !== asset.bytes) throw new Error(asset.id + " byte count mismatch");
-      if ((await this.sha256(encoded)) !== asset.sha256)
-        throw new Error(asset.id + " SHA-256 mismatch");
+      if (encoded.byteLength !== asset.bytes) throw new Error(`${asset.id} byte count mismatch`);
+      if ((await this.sha256(encoded)) !== asset.sha256) {
+        throw new Error(`${asset.id} SHA-256 mismatch`);
+      }
       this.guardPackGeneration(packGeneration);
       if (asset.kind === "background" && this.streamedMusic) {
         await this.streamedMusic.music.load(encoded, asset, signal);
@@ -1258,20 +1231,20 @@ export class AudioEngine {
   }
 
   private async fetchBytes(url: string, expectedMime: string, signal: AbortSignal) {
-    const fetcher = this.fetcher;
-    if (!fetcher) throw new Error("Pack fetch is unavailable");
+    if (!this.fetcher) throw new Error("Pack fetch is unavailable");
     this.pendingFetches += 1;
     this.maxInFlightFetches = Math.max(this.maxInFlightFetches, this.pendingFetches);
     try {
-      const response = await this.abortable(fetcher(url, { signal }), signal);
-      if (!response.ok) throw new Error("Audio request failed with " + response.status);
+      const response = await this.abortable(this.fetcher(url, { signal }), signal);
+      if (!response.ok) throw new Error(`Audio request failed with ${response.status}`);
       const contentType = response.headers
         .get("content-type")
         ?.split(";", 1)[0]
         ?.trim()
         .toLowerCase();
-      if (contentType !== expectedMime)
-        throw new Error("Unexpected audio MIME " + (contentType ?? "missing"));
+      if (contentType !== expectedMime) {
+        throw new Error(`Unexpected audio MIME ${contentType ?? "missing"}`);
+      }
       return await this.abortable(response.arrayBuffer(), signal);
     } finally {
       this.pendingFetches = Math.max(0, this.pendingFetches - 1);
@@ -1279,12 +1252,11 @@ export class AudioEngine {
   }
 
   private async decode(encoded: ArrayBuffer) {
-    const context = this.context;
-    if (!context) throw new Error("Audio context closed during decode");
+    if (!this.context) throw new Error("Audio context closed during decode");
     this.pendingDecodes += 1;
     this.maxInFlightDecodes = Math.max(this.maxInFlightDecodes, this.pendingDecodes);
     try {
-      return await context.decodeAudioData(encoded);
+      return await this.context.decodeAudioData(encoded);
     } finally {
       this.pendingDecodes = Math.max(0, this.pendingDecodes - 1);
     }
@@ -1313,16 +1285,16 @@ export class AudioEngine {
 
   private validateDecodedAsset(asset: QinAudioAssetV1, buffer: AudioBuffer) {
     if (buffer.numberOfChannels !== asset.channels) {
-      throw new Error(asset.id + " decoded channels mismatch");
+      throw new Error(`${asset.id} decoded channels mismatch`);
     }
-    const duration = buffer.duration;
-    if (!Number.isFinite(duration) || Math.abs(duration - asset.durationSeconds) > 0.25) {
-      throw new Error(asset.id + " decoded duration mismatch");
+    if (
+      !Number.isFinite(buffer.duration) ||
+      Math.abs(buffer.duration - asset.durationSeconds) > 0.25
+    ) {
+      throw new Error(`${asset.id} decoded duration mismatch`);
     }
-    if (asset.kind === "background") {
-      if (asset.loop!.endSeconds > duration) {
-        throw new Error(asset.id + " decoded loop range is invalid");
-      }
+    if (asset.kind === "background" && asset.loop!.endSeconds > buffer.duration) {
+      throw new Error(`${asset.id} decoded loop range is invalid`);
     }
   }
 
@@ -1334,15 +1306,14 @@ export class AudioEngine {
       this.mix.music === 0 ||
       this.packState !== "ready" ||
       this.authoredMusic
-    )
+    ) {
       return;
+    }
     if (this.streamedMusic) {
       this.startStreamingMusic();
       return;
     }
-    const asset = this.manifest?.assets.find(
-      (candidate) => candidate.id === "music.qin-procession",
-    );
+    const asset = this.manifest?.assets.find((c) => c.id === "music.qin-procession");
     const buffer = this.authoredBuffers.get("music.qin-procession");
     const synth = this.synthMusic;
     if (!asset?.loop || !buffer || !synth) return;
@@ -1357,8 +1328,7 @@ export class AudioEngine {
       scheduleStart: (source, gain) => {
         source.loopStart = asset.loop!.startSeconds;
         source.loopEnd = asset.loop!.endSeconds;
-        gain.gain.setValueAtTime(0, boundaryTime);
-        gain.gain.linearRampToValueAtTime(1, fadeEnd);
+        this.rampGain(gain, 0, 1, boundaryTime, fadeEnd);
         source.start(boundaryTime, asset.loop!.startSeconds);
       },
     });
@@ -1368,8 +1338,7 @@ export class AudioEngine {
     }
     this.authoredMusic = authored;
     this.musicMode = "authored";
-    synth.gain.gain.setValueAtTime(1, boundaryTime);
-    synth.gain.gain.linearRampToValueAtTime(0, fadeEnd);
+    this.rampGain(synth.gain, 1, 0, boundaryTime, fadeEnd);
     this.stopEntry(synth, fadeEnd);
   }
 
@@ -1379,8 +1348,9 @@ export class AudioEngine {
       packGeneration !== this.packGeneration ||
       this.packState === "unavailable" ||
       this.packState === "unrequested"
-    )
+    ) {
       return;
+    }
     if (abort) this.abortPack();
     this.clearPackDeadline();
     this.packState = "unavailable";
@@ -1408,10 +1378,8 @@ export class AudioEngine {
         retiringSynth?.stopRequested && retiringSynth.stopWhen !== null
           ? Math.max(now + 1, retiringSynth.stopWhen)
           : now + 1;
-      synth.gain.gain.setValueAtTime(0, now);
-      synth.gain.gain.linearRampToValueAtTime(1, fadeEnd);
-      authored.gain.gain.setValueAtTime(1, now);
-      authored.gain.gain.linearRampToValueAtTime(0, now + 1);
+      this.rampGain(synth.gain, 0, 1, now, fadeEnd);
+      this.rampGain(authored.gain, 1, 0, now, now + 1);
       this.stopEntry(authored, now + 1);
     }
     this.musicMode = "synth";
@@ -1445,9 +1413,7 @@ export class AudioEngine {
     return buffersByteSize([
       ...this.authoredBuffers.values(),
       ...this.loadingAuthoredBuffers.values(),
-      ...[...this.active]
-        .filter((entry) => entry.kind.startsWith("authored"))
-        .map((entry) => entry.buffer),
+      ...[...this.active].filter((e) => e.kind.startsWith("authored")).map((e) => e.buffer),
     ]);
   }
 
@@ -1456,7 +1422,7 @@ export class AudioEngine {
       ...this.buffers.values(),
       ...this.authoredBuffers.values(),
       ...this.loadingAuthoredBuffers.values(),
-      ...[...this.active].map((entry) => entry.buffer),
+      ...[...this.active].map((e) => e.buffer),
     ]);
   }
 }

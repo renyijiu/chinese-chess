@@ -7,21 +7,17 @@ type SemanticCuePlan = Readonly<{
   capture: Extract<AudioTransientCueId, "system.capture"> | null;
   completion: Exclude<AudioTransientCueId, "system.capture"> | null;
 }>;
-
 type ScheduleHandle = ReturnType<typeof setTimeout> | number;
-
 type SemanticAudioOutput = Readonly<{
   isTransientEligible(): boolean;
   playTransient(cue: AudioTransientCueId): boolean;
 }>;
-
 type SemanticAudioDirectorOptions = Readonly<{
   captureDurationMs?: number;
   clearScheduled?: (handle: ScheduleHandle) => void;
   completionGapMs?: number;
   schedule?: (callback: () => void, delayMs: number) => ScheduleHandle;
 }>;
-
 type SemanticLedger = {
   captureConsumed: boolean;
   completionConsumed: boolean;
@@ -36,20 +32,17 @@ const COMPENSATING_CAUSES = new Set<TimelineEndReason>([
   "presentation-error",
 ]);
 const MAX_COMPLETED_ACTIONS = 256;
-const AUDITED_CAPTURE_DURATION_MS = 420;
-const DEFAULT_COMPLETION_GAP_MS = 80;
 
 export function deriveSemanticCuePlan(transition: GameActionTransition): SemanticCuePlan {
   if (transition.events.some((event) => event.type === "MoveUndone")) {
     return { capture: null, completion: null };
   }
-
   const capture = transition.events.some((event) => event.type === "PieceCaptured")
     ? "system.capture"
     : null;
   const ended = transition.events.find((event) => event.type === "GameEnded");
   if (ended?.type === "GameEnded") {
-    const winner = ended.status.winner;
+    const { winner } = ended.status;
     return {
       capture,
       completion:
@@ -60,7 +53,6 @@ export function deriveSemanticCuePlan(transition: GameActionTransition): Semanti
             : "system.defeat",
     };
   }
-
   return {
     capture,
     completion: transition.events.some((event) => event.type === "CheckDeclared")
@@ -84,8 +76,7 @@ export class SemanticAudioDirector {
   constructor(output: SemanticAudioOutput, options: SemanticAudioDirectorOptions = {}) {
     this.output = output;
     this.captureCompletionDelayMs =
-      Math.max(0, options.captureDurationMs ?? AUDITED_CAPTURE_DURATION_MS) +
-      Math.max(0, options.completionGapMs ?? DEFAULT_COMPLETION_GAP_MS);
+      Math.max(0, options.captureDurationMs ?? 420) + Math.max(0, options.completionGapMs ?? 80);
     this.schedule = options.schedule ?? ((callback, delayMs) => setTimeout(callback, delayMs));
     this.clearScheduled =
       options.clearScheduled ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
@@ -96,8 +87,9 @@ export class SemanticAudioDirector {
   }
 
   begin(transition: GameActionTransition) {
-    if (this.completedIds.has(transition.actionId) || this.ledgers.has(transition.actionId))
+    if (this.completedIds.has(transition.actionId) || this.ledgers.has(transition.actionId)) {
       return false;
+    }
     const plan = deriveSemanticCuePlan(transition);
     if (!plan.capture && !plan.completion) {
       this.rememberCompleted(transition.actionId);
@@ -116,21 +108,19 @@ export class SemanticAudioDirector {
   marker(actionId: string, marker: PresentationMarker) {
     const ledger = this.ledgers.get(actionId);
     if (!ledger || ledger.settling) return;
-    if (marker === "impact") this.consumeCapture(ledger);
-    if (marker === "complete") this.consumeCompletion(ledger);
+    if (marker === "impact") this.consume(ledger, "capture");
+    if (marker === "complete") this.consume(ledger, "completion");
   }
 
   settle(actionId: string, cause: TimelineEndReason) {
     const ledger = this.ledgers.get(actionId);
     if (!ledger) return;
-
     if (ledger.settling) {
       if (cause === "match-reset" || cause === "game-replaced" || cause === "dispose") {
         this.finish(actionId, ledger);
       }
       return;
     }
-
     ledger.settling = true;
     if (!COMPENSATING_CAUSES.has(cause) || !this.eligible()) {
       ledger.captureConsumed = true;
@@ -140,27 +130,21 @@ export class SemanticAudioDirector {
     }
 
     const captureWasMissing = !ledger.captureConsumed;
-    this.consumeCapture(ledger);
-    if (ledger.completionConsumed) {
+    this.consume(ledger, "capture");
+    if (ledger.completionConsumed || !captureWasMissing) {
+      this.consume(ledger, "completion");
       this.finish(actionId, ledger);
       return;
     }
-    if (!captureWasMissing) {
-      this.consumeCompletion(ledger);
-      this.finish(actionId, ledger);
-      return;
-    }
-
     try {
       ledger.scheduled = this.schedule(() => {
-        const current = this.ledgers.get(actionId);
-        if (current !== ledger) return;
+        if (this.ledgers.get(actionId) !== ledger) return;
         ledger.scheduled = null;
-        this.consumeCompletion(ledger);
+        this.consume(ledger, "completion");
         this.finish(actionId, ledger);
       }, this.captureCompletionDelayMs);
     } catch {
-      this.consumeCompletion(ledger);
+      this.consume(ledger, "completion");
       this.finish(actionId, ledger);
     }
   }
@@ -176,24 +160,14 @@ export class SemanticAudioDirector {
     this.completedIds.clear();
   }
 
-  private consumeCapture(ledger: SemanticLedger) {
-    if (ledger.captureConsumed) return;
-    ledger.captureConsumed = true;
-    if (ledger.plan.capture && this.eligible()) {
+  private consume(ledger: SemanticLedger, slot: "capture" | "completion") {
+    const flag = slot === "capture" ? "captureConsumed" : "completionConsumed";
+    if (ledger[flag]) return;
+    ledger[flag] = true;
+    const cue = ledger.plan[slot];
+    if (cue && this.eligible()) {
       try {
-        this.output.playTransient(ledger.plan.capture);
-      } catch {
-        /* Audio cannot reject presentation. */
-      }
-    }
-  }
-
-  private consumeCompletion(ledger: SemanticLedger) {
-    if (ledger.completionConsumed) return;
-    ledger.completionConsumed = true;
-    if (ledger.plan.completion && this.eligible()) {
-      try {
-        this.output.playTransient(ledger.plan.completion);
+        this.output.playTransient(cue);
       } catch {
         /* Audio cannot reject presentation. */
       }

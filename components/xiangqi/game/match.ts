@@ -11,9 +11,7 @@ export type OpponentTier =
   | "lightweight-hard"
   | "fairy-master";
 
-export type LocalMatchConfig = Readonly<{
-  mode: "local";
-}>;
+export type LocalMatchConfig = Readonly<{ mode: "local" }>;
 
 export type ComputerMatchConfig = Readonly<{
   mode: "computer";
@@ -54,13 +52,13 @@ export class MatchConfigError extends Error {
   }
 }
 
-const DIFFICULTIES = new Set<ComputerDifficulty>(["easy", "normal", "hard", "master"]);
-const TIERS = new Set<OpponentTier>([
-  "lightweight-easy",
-  "lightweight-normal",
-  "lightweight-hard",
-  "fairy-master",
-]);
+const DEFAULT_TIER: Readonly<Record<ComputerDifficulty, OpponentTier>> = {
+  easy: "lightweight-easy",
+  normal: "lightweight-normal",
+  hard: "lightweight-hard",
+  master: "fairy-master",
+};
+const TIERS = new Set<OpponentTier>(Object.values(DEFAULT_TIER));
 const COMPUTER_KEYS = [
   "dieResult",
   "effectiveTier",
@@ -83,69 +81,36 @@ const ONLINE_KEYS = [
 ] as const;
 
 function systemEntropy(target: Uint8Array): void {
-  const cryptoApi = globalThis.crypto;
-  if (!cryptoApi?.getRandomValues) {
+  if (!globalThis.crypto?.getRandomValues) {
     throw new MatchConfigError("Secure random values are unavailable in this browser.");
   }
-  cryptoApi.getRandomValues(target);
+  globalThis.crypto.getRandomValues(target);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-function hasExactKeys(value: Record<string, unknown>, expected: ReadonlyArray<string>): boolean {
-  const actual = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return (
-    actual.length === sortedExpected.length &&
-    actual.every((key, index) => key === sortedExpected[index])
-  );
-}
+const hasExactKeys = (value: Record<string, unknown>, expected: ReadonlyArray<string>): boolean =>
+  Object.keys(value).length === expected.length &&
+  expected.every((key) => Object.hasOwn(value, key));
 
-function isDifficulty(value: unknown): value is ComputerDifficulty {
-  return typeof value === "string" && DIFFICULTIES.has(value as ComputerDifficulty);
-}
-
-function isOpponentTier(value: unknown): value is OpponentTier {
-  return typeof value === "string" && TIERS.has(value as OpponentTier);
-}
-
-function isBoundedId(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 128;
-}
+const isBoundedId = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0 && value.length <= 128;
 
 export function onlineSideForRematch(
   rematchIndex: number,
   signalingRole: OnlineMatchConfig["signalingRole"],
 ): Side {
   const hostSide = rematchIndex % 2 === 0 ? "red" : "black";
-  if (signalingRole === "host") return hostSide;
-  return hostSide === "red" ? "black" : "red";
+  return signalingRole === "host" ? hostSide : hostSide === "red" ? "black" : "red";
 }
 
-function defaultTier(difficulty: ComputerDifficulty): OpponentTier {
-  switch (difficulty) {
-    case "easy":
-      return "lightweight-easy";
-    case "normal":
-      return "lightweight-normal";
-    case "hard":
-      return "lightweight-hard";
-    case "master":
-      return "fairy-master";
-  }
-}
-
-export function isValidTierTransition(
+export const isValidTierTransition = (
   requestedDifficulty: ComputerDifficulty,
   effectiveTier: OpponentTier,
-): boolean {
-  return (
-    effectiveTier === defaultTier(requestedDifficulty) ||
-    (requestedDifficulty === "master" && effectiveTier === "lightweight-hard")
-  );
-}
+): boolean =>
+  effectiveTier === DEFAULT_TIER[requestedDifficulty] ||
+  (requestedDifficulty === "master" && effectiveTier === "lightweight-hard");
 
 export function humanSideForDie(dieResult: number): Side {
   if (!Number.isInteger(dieResult) || dieResult < 1 || dieResult > 6) {
@@ -159,9 +124,9 @@ export function rollFairDie(entropy: EntropySource = systemEntropy): DieResult {
   for (;;) {
     entropy(sample);
     const value = sample[0];
-    if (value === undefined)
+    if (value === undefined) {
       throw new MatchConfigError("Entropy source did not fill the sample byte.");
-    // 252 is the largest multiple of six that fits in one byte's 256 outcomes.
+    }
     if (value < 252) return ((value % 6) + 1) as DieResult;
   }
 }
@@ -226,18 +191,21 @@ export function parseMatchConfig(value: unknown): MatchConfig {
     value.matchId.trim().length === 0 ||
     typeof value.seed !== "string" ||
     value.seed.trim().length === 0 ||
-    !isDifficulty(value.requestedDifficulty) ||
-    !isOpponentTier(value.effectiveTier) ||
+    typeof value.requestedDifficulty !== "string" ||
+    !(value.requestedDifficulty in DEFAULT_TIER) ||
+    typeof value.effectiveTier !== "string" ||
+    !TIERS.has(value.effectiveTier as OpponentTier) ||
     (value.humanSide !== "red" && value.humanSide !== "black") ||
     typeof value.dieResult !== "number"
   ) {
     throw new MatchConfigError("Computer match config contains an invalid field.");
   }
-  const derivedSide = humanSideForDie(value.dieResult);
-  if (value.humanSide !== derivedSide) {
+  const requestedDifficulty = value.requestedDifficulty as ComputerDifficulty;
+  const effectiveTier = value.effectiveTier as OpponentTier;
+  if (value.humanSide !== humanSideForDie(value.dieResult)) {
     throw new MatchConfigError("Human side does not match the persisted die result.");
   }
-  if (!isValidTierTransition(value.requestedDifficulty, value.effectiveTier)) {
+  if (!isValidTierTransition(requestedDifficulty, effectiveTier)) {
     throw new MatchConfigError("Requested difficulty and effective tier are incompatible.");
   }
   return {
@@ -246,14 +214,16 @@ export function parseMatchConfig(value: unknown): MatchConfig {
     seed: value.seed,
     dieResult: value.dieResult as DieResult,
     humanSide: value.humanSide,
-    requestedDifficulty: value.requestedDifficulty,
-    effectiveTier: value.effectiveTier,
+    requestedDifficulty,
+    effectiveTier,
   };
 }
 
-export function createLocalMatch(game: GameState = createInitialGame()): SavedMatch {
-  return { config: { mode: "local" }, game, revision: game.revision };
-}
+export const createLocalMatch = (game: GameState = createInitialGame()): SavedMatch => ({
+  config: { mode: "local" },
+  game,
+  revision: game.revision,
+});
 
 export function createComputerMatch(
   requestedDifficulty: ComputerDifficulty,
@@ -262,16 +232,19 @@ export function createComputerMatch(
   const entropy = options.entropy ?? systemEntropy;
   const game = options.game ?? createInitialGame();
   const dieResult = rollFairDie(entropy);
-  const config: ComputerMatchConfig = {
-    mode: "computer",
-    matchId: `match-${randomHex(entropy)}`,
-    seed: randomHex(entropy),
-    dieResult,
-    humanSide: humanSideForDie(dieResult),
-    requestedDifficulty,
-    effectiveTier: defaultTier(requestedDifficulty),
+  return {
+    config: {
+      mode: "computer",
+      matchId: `match-${randomHex(entropy)}`,
+      seed: randomHex(entropy),
+      dieResult,
+      humanSide: humanSideForDie(dieResult),
+      requestedDifficulty,
+      effectiveTier: DEFAULT_TIER[requestedDifficulty],
+    },
+    game,
+    revision: game.revision,
   };
-  return { config, game, revision: game.revision };
 }
 
 export function createOnlineMatch(
@@ -279,9 +252,7 @@ export function createOnlineMatch(
   game: GameState = createInitialGame(),
 ): SavedMatch {
   const parsed = parseMatchConfig(config);
-  if (parsed.mode !== "online") {
-    throw new MatchConfigError("Expected an online match config.");
-  }
+  if (parsed.mode !== "online") throw new MatchConfigError("Expected an online match config.");
   return { config: parsed, game, revision: game.revision };
 }
 
@@ -295,8 +266,5 @@ export function setEffectiveOpponentTier(
   if (!isValidTierTransition(savedMatch.config.requestedDifficulty, effectiveTier)) {
     throw new MatchConfigError("Requested difficulty and effective tier are incompatible.");
   }
-  return {
-    ...savedMatch,
-    config: { ...savedMatch.config, effectiveTier },
-  };
+  return { ...savedMatch, config: { ...savedMatch.config, effectiveTier } };
 }

@@ -14,9 +14,16 @@ export const GAME_SETTINGS_KEY = "xiangqi3d:settings:v1";
 
 const SAVE_KIND = "xiangqi-game-save";
 const SAVE_VERSION = 3;
-const PREVIOUS_SAVE_VERSION = 2;
-const LEGACY_SAVE_VERSION = 1;
 const SETTINGS_VERSION = 1;
+const VERSIONED_KEYS = ["kind", "version", "savedAt", "revision", "serialized", "match"] as const;
+const LEGACY_KEYS = ["kind", "version", "savedAt", "serialized"] as const;
+const OPTIONAL_VOLUME_KEYS = [
+  "musicVolume",
+  "ambientVolume",
+  "voiceVolume",
+  "sfxVolume",
+  "uiVolume",
+] as const;
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -25,10 +32,7 @@ export interface StorageLike {
 
 const saveValidationCaches = new WeakMap<
   StorageLike,
-  {
-    replay: GameReplayValidator;
-    primary: string | null;
-  }
+  { replay: GameReplayValidator; primary: string | null }
 >();
 
 export type GameSettings = Readonly<{
@@ -80,110 +84,90 @@ export type GameStorageWriteResult =
   | Readonly<{ ok: true; resumable: true }>
   | Readonly<{ ok: false; resumable: false; warning: string }>;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-function hasExactKeys(value: Record<string, unknown>, expected: ReadonlyArray<string>): boolean {
-  const actual = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return (
-    actual.length === sortedExpected.length &&
-    actual.every((key, index) => key === sortedExpected[index])
-  );
-}
+const hasExactKeys = (value: Record<string, unknown>, expected: ReadonlyArray<string>): boolean =>
+  Object.keys(value).length === expected.length &&
+  expected.every((key) => Object.hasOwn(value, key));
 
-function isStoredRevision(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
-}
+const isStoredRevision = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0;
 
-function parseVersionedEnvelope(raw: string, version: 2 | 3): SavedMatch {
-  const value: unknown = JSON.parse(raw);
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(value, ["kind", "version", "savedAt", "revision", "serialized", "match"]) ||
-    value.kind !== SAVE_KIND ||
-    value.version !== version ||
-    typeof value.savedAt !== "number" ||
-    !Number.isFinite(value.savedAt) ||
-    !isStoredRevision(value.revision) ||
-    typeof value.serialized !== "string"
-  ) {
-    throw new Error("Unsupported local save envelope");
-  }
-  const game = deserializeGame(value.serialized);
-  if (game.revision !== value.revision) {
-    throw new Error("Stored and replayed revisions do not match");
-  }
-  const match = parseMatchConfig(value.match);
-  if (version === PREVIOUS_SAVE_VERSION && match.mode === "online") {
-    throw new Error("Online matches require a v3 save envelope");
-  }
-  return { config: match, game, revision: value.revision };
-}
-
-function parseLegacyEnvelope(raw: string): SavedMatch {
-  const value: unknown = JSON.parse(raw);
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(value, ["kind", "version", "savedAt", "serialized"]) ||
-    value.kind !== SAVE_KIND ||
-    value.version !== LEGACY_SAVE_VERSION ||
-    typeof value.savedAt !== "number" ||
-    !Number.isFinite(value.savedAt) ||
-    typeof value.serialized !== "string"
-  ) {
-    throw new Error("Unsupported legacy local save envelope");
-  }
-  return createLocalMatch(deserializeGame(value.serialized));
-}
-
-function tryLoad(raw: string | null, version: 2 | 3 = SAVE_VERSION): SavedMatch | null {
+function tryLoadEnvelope(raw: string | null, version: 1 | 2 | 3): SavedMatch | null {
   if (!raw) return null;
   try {
-    return parseVersionedEnvelope(raw, version);
+    const value: unknown = JSON.parse(raw);
+    if (
+      !isRecord(value) ||
+      !hasExactKeys(value, version === 1 ? LEGACY_KEYS : VERSIONED_KEYS) ||
+      value.kind !== SAVE_KIND ||
+      value.version !== version ||
+      typeof value.savedAt !== "number" ||
+      !Number.isFinite(value.savedAt) ||
+      typeof value.serialized !== "string"
+    ) {
+      return null;
+    }
+    const game = deserializeGame(value.serialized);
+    if (version === 1) return createLocalMatch(game);
+    if (!isStoredRevision(value.revision) || game.revision !== value.revision) return null;
+    const match = parseMatchConfig(value.match);
+    if (version === 2 && match.mode === "online") return null;
+    return { config: match, game, revision: value.revision };
   } catch {
     return null;
   }
 }
 
-function tryLoadLegacy(raw: string | null): SavedMatch | null {
-  if (!raw) return null;
-  try {
-    return parseLegacyEnvelope(raw);
-  } catch {
-    return null;
-  }
-}
-
-function loadedResult(
-  savedMatch: SavedMatch,
-  source: "primary" | "backup",
-  options: Readonly<{ migratedFrom?: 1 | 2; warning?: string }> = {},
-): LoadGameResult {
-  return {
-    savedMatch,
-    game: savedMatch.game,
-    source,
-    resumeKind: savedMatch.config.mode === "online" ? "reconnect" : "direct",
-    ...options,
-  };
-}
+const LOAD_SLOTS: readonly Readonly<{
+  key: string;
+  version: 1 | 2 | 3;
+  source: "primary" | "backup";
+  migratedFrom?: 1 | 2;
+  warning?: string;
+}>[] = [
+  { key: GAME_SAVE_KEY, version: 3, source: "primary" },
+  {
+    key: GAME_SAVE_BACKUP_KEY,
+    version: 3,
+    source: "backup",
+    warning: "主存档损坏，已恢复最后一次有效备份。",
+  },
+  {
+    key: GAME_SAVE_V2_KEY,
+    version: 2,
+    source: "primary",
+    migratedFrom: 2,
+    warning: "旧版对局存档已安全迁移。",
+  },
+  {
+    key: GAME_SAVE_V2_BACKUP_KEY,
+    version: 2,
+    source: "backup",
+    migratedFrom: 2,
+    warning: "旧版主存档损坏，已迁移最后一次有效备份。",
+  },
+  {
+    key: LEGACY_GAME_SAVE_KEY,
+    version: 1,
+    source: "primary",
+    migratedFrom: 1,
+    warning: "旧版本地双人存档已安全迁移。",
+  },
+  {
+    key: LEGACY_GAME_SAVE_BACKUP_KEY,
+    version: 1,
+    source: "backup",
+    migratedFrom: 1,
+    warning: "旧版主存档损坏，已迁移最后一次有效备份。",
+  },
+];
 
 export function loadGameSnapshot(storage: StorageLike): LoadGameResult {
-  let primary: string | null = null;
-  let backup: string | null = null;
-  let v2Primary: string | null = null;
-  let v2Backup: string | null = null;
-  let legacyPrimary: string | null = null;
-  let legacyBackup: string | null = null;
+  let raws: (string | null)[];
   try {
-    primary = storage.getItem(GAME_SAVE_KEY);
-    backup = storage.getItem(GAME_SAVE_BACKUP_KEY);
-    v2Primary = storage.getItem(GAME_SAVE_V2_KEY);
-    v2Backup = storage.getItem(GAME_SAVE_V2_BACKUP_KEY);
-    legacyPrimary = storage.getItem(LEGACY_GAME_SAVE_KEY);
-    legacyBackup = storage.getItem(LEGACY_GAME_SAVE_BACKUP_KEY);
+    raws = LOAD_SLOTS.map((slot) => storage.getItem(slot.key));
   } catch {
     return {
       savedMatch: null,
@@ -194,84 +178,30 @@ export function loadGameSnapshot(storage: StorageLike): LoadGameResult {
     };
   }
 
-  const primaryMatch = tryLoad(primary);
-  if (primaryMatch) return loadedResult(primaryMatch, "primary");
-
-  const backupMatch = tryLoad(backup);
-  if (backupMatch) {
-    return loadedResult(backupMatch, "backup", {
-      warning: "主存档损坏，已恢复最后一次有效备份。",
-    });
+  for (let i = 0; i < LOAD_SLOTS.length; i += 1) {
+    const slot = LOAD_SLOTS[i]!;
+    const savedMatch = tryLoadEnvelope(raws[i] ?? null, slot.version);
+    if (savedMatch) {
+      return {
+        savedMatch,
+        game: savedMatch.game,
+        source: slot.source,
+        resumeKind: savedMatch.config.mode === "online" ? "reconnect" : "direct",
+        ...(slot.migratedFrom ? { migratedFrom: slot.migratedFrom } : {}),
+        ...(slot.warning ? { warning: slot.warning } : {}),
+      };
+    }
   }
 
-  const v2PrimaryMatch = tryLoad(v2Primary, PREVIOUS_SAVE_VERSION);
-  if (v2PrimaryMatch) {
-    return loadedResult(v2PrimaryMatch, "primary", {
-      migratedFrom: 2,
-      warning: "旧版对局存档已安全迁移。",
-    });
-  }
-
-  const v2BackupMatch = tryLoad(v2Backup, PREVIOUS_SAVE_VERSION);
-  if (v2BackupMatch) {
-    return loadedResult(v2BackupMatch, "backup", {
-      migratedFrom: 2,
-      warning: "旧版主存档损坏，已迁移最后一次有效备份。",
-    });
-  }
-
-  const legacyPrimaryMatch = tryLoadLegacy(legacyPrimary);
-  if (legacyPrimaryMatch) {
-    return loadedResult(legacyPrimaryMatch, "primary", {
-      migratedFrom: 1,
-      warning: "旧版本地双人存档已安全迁移。",
-    });
-  }
-
-  const legacyBackupMatch = tryLoadLegacy(legacyBackup);
-  if (legacyBackupMatch) {
-    return loadedResult(legacyBackupMatch, "backup", {
-      migratedFrom: 1,
-      warning: "旧版主存档损坏，已迁移最后一次有效备份。",
-    });
-  }
-
-  if (primary || backup || v2Primary || v2Backup || legacyPrimary || legacyBackup) {
-    return {
-      savedMatch: null,
-      game: null,
-      source: "none",
-      resumeKind: "none",
-      warning: "本地存档已损坏，开始新局前不会覆盖原数据。",
-    };
-  }
-  return { savedMatch: null, game: null, source: "none", resumeKind: "none" };
-}
-
-function isSavedMatch(value: SavedMatch | GameState): value is SavedMatch {
-  return "config" in value && "game" in value;
-}
-
-function normalizeSavedMatch(
-  value: SavedMatch | GameState,
-  replay: GameReplayValidator,
-): Readonly<{
-  savedMatch: SavedMatch;
-  serialized: string;
-}> {
-  const savedMatch = isSavedMatch(value) ? value : createLocalMatch(value);
-  const config = parseMatchConfig(savedMatch.config);
-  if (!isStoredRevision(savedMatch.revision) || savedMatch.revision !== savedMatch.game.revision) {
-    throw new Error("Saved match revision does not match its game state");
-  }
-  const serialized = serializeGame(savedMatch.game);
-  if (replay.validate(serialized) !== savedMatch.revision) {
-    throw new Error("Saved match replay does not produce its stored revision");
-  }
-  return {
-    savedMatch: { config, game: savedMatch.game, revision: savedMatch.revision },
-    serialized,
-  };
+  return raws.some(Boolean)
+    ? {
+        savedMatch: null,
+        game: null,
+        source: "none",
+        resumeKind: "none",
+        warning: "本地存档已损坏，开始新局前不会覆盖原数据。",
+      }
+    : { savedMatch: null, game: null, source: "none", resumeKind: "none" };
 }
 
 export function saveGameSnapshot(
@@ -286,19 +216,26 @@ export function saveGameSnapshot(
       cache = { replay: new GameReplayValidator(), primary: null };
       saveValidationCaches.set(storage, cache);
     }
-    const { savedMatch, serialized } = normalizeSavedMatch(value, cache.replay);
+    const base = "config" in value && "game" in value ? value : createLocalMatch(value);
+    const config = parseMatchConfig(base.config);
+    if (!isStoredRevision(base.revision) || base.revision !== base.game.revision) {
+      throw new Error("Saved match revision does not match its game state");
+    }
+    const serialized = serializeGame(base.game);
+    if (cache.replay.validate(serialized) !== base.revision) {
+      throw new Error("Saved match replay does not produce its stored revision");
+    }
     const current = storage.getItem(GAME_SAVE_KEY);
-    // Compare actual storage bytes so writes from another tab are always revalidated.
-    if (current && (current === cache.primary || tryLoad(current))) {
+    if (current && (current === cache.primary || tryLoadEnvelope(current, SAVE_VERSION))) {
       storage.setItem(GAME_SAVE_BACKUP_KEY, current);
     }
     const envelope: SaveEnvelope = {
       kind: SAVE_KIND,
       version: SAVE_VERSION,
       savedAt,
-      revision: savedMatch.revision,
+      revision: base.revision,
       serialized,
-      match: savedMatch.config,
+      match: config,
     };
     const raw = JSON.stringify(envelope);
     storage.setItem(GAME_SAVE_KEY, raw);
@@ -313,17 +250,8 @@ export function saveGameSnapshot(
   }
 }
 
-function isQualityTier(value: unknown): value is QualityTier {
-  return value === "high" || value === "medium" || value === "low";
-}
-
-function isVolume(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
-}
-
-function optionalVolume(value: unknown, fallback: number) {
-  return value === undefined ? fallback : isVolume(value) ? value : null;
-}
+const isVolume = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
 export function loadGameSettings(storage: StorageLike): GameSettings {
   try {
@@ -333,38 +261,26 @@ export function loadGameSettings(storage: StorageLike): GameSettings {
     if (
       !isRecord(value) ||
       value.version !== SETTINGS_VERSION ||
-      !isQualityTier(value.quality) ||
+      (value.quality !== "high" && value.quality !== "medium" && value.quality !== "low") ||
       !isVolume(value.masterVolume) ||
       typeof value.muted !== "boolean" ||
       typeof value.reducedMotion !== "boolean"
     ) {
       return DEFAULT_GAME_SETTINGS;
     }
-    const musicVolume = optionalVolume(value.musicVolume, DEFAULT_GAME_SETTINGS.musicVolume);
-    const ambientVolume = optionalVolume(value.ambientVolume, DEFAULT_GAME_SETTINGS.ambientVolume);
-    const voiceVolume = optionalVolume(value.voiceVolume, DEFAULT_GAME_SETTINGS.voiceVolume);
-    const sfxVolume = optionalVolume(value.sfxVolume, DEFAULT_GAME_SETTINGS.sfxVolume);
-    const uiVolume = optionalVolume(value.uiVolume, DEFAULT_GAME_SETTINGS.uiVolume);
-    if (
-      musicVolume === null ||
-      ambientVolume === null ||
-      voiceVolume === null ||
-      sfxVolume === null ||
-      uiVolume === null
-    ) {
-      return DEFAULT_GAME_SETTINGS;
-    }
-    return {
+    const next: Record<string, unknown> = {
       quality: value.quality,
       masterVolume: value.masterVolume,
-      musicVolume,
-      ambientVolume,
-      voiceVolume,
-      sfxVolume,
-      uiVolume,
       muted: value.muted,
       reducedMotion: value.reducedMotion,
     };
+    for (const key of OPTIONAL_VOLUME_KEYS) {
+      const candidate = value[key];
+      if (candidate === undefined) next[key] = DEFAULT_GAME_SETTINGS[key];
+      else if (isVolume(candidate)) next[key] = candidate;
+      else return DEFAULT_GAME_SETTINGS;
+    }
+    return next as GameSettings;
   } catch {
     return DEFAULT_GAME_SETTINGS;
   }

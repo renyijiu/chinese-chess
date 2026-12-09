@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -22,7 +24,6 @@ import {
   type Side,
   type Square,
 } from "../../lib/xiangqi/index";
-import { decodeSignalingMessageV1 } from "../../lib/xiangqi/online";
 import {
   OpponentCoordinator,
   type OpponentCandidateRelease,
@@ -79,8 +80,6 @@ import type {
   OnlineMatchSessionSnapshot,
 } from "./online/OnlineMatchSession";
 import type { OnlineCommitContext } from "./online/OnlineMatchCoordinator";
-import { OnlineStatusCard } from "./online/OnlineStatusCard";
-import { SignalingWizard } from "./online/SignalingWizard";
 import { resolveOnlineRuntimeConfig } from "./online/config";
 import { PresentationStore } from "./presentation/PresentationStore";
 import { attachAudioDiagnostics, attachPresentationDiagnostics } from "./runtime/test-faults";
@@ -103,6 +102,13 @@ import {
 } from "./hud/GameHud";
 import { GameInitializationShell } from "./hud/GameInitializationShell";
 import { KeyboardBoardControl } from "./hud/KeyboardBoardControl";
+
+const OnlineStatusCard = lazy(() =>
+  import("./online/OnlineStatusCard").then((m) => ({ default: m.OnlineStatusCard })),
+);
+const SignalingWizard = lazy(() =>
+  import("./online/SignalingWizard").then((m) => ({ default: m.SignalingWizard })),
+);
 
 type NewGameTarget =
   | Readonly<{ mode: "local" }>
@@ -127,6 +133,8 @@ const ONLINE_RUNTIME_CONFIG = resolveOnlineRuntimeConfig(
   process.env.NEXT_PUBLIC_XIANGQI_ONLINE_ENABLED,
   process.env.NEXT_PUBLIC_XIANGQI_STUN_URLS,
 );
+const DEFAULT_SQUARE: Square = { file: 4, rank: 0 };
+const sideLabel = (side: Side) => (side === "red" ? "红方" : "黑方");
 
 function randomOnlineId(prefix: string): string {
   const bytes = new Uint8Array(16);
@@ -142,20 +150,32 @@ function browserStorage(): StorageLike | null {
   }
 }
 
-function shouldAutoFocusKeyboardBoard(): boolean {
-  return !window.matchMedia("(max-width: 680px) and (pointer: coarse)").matches;
-}
+const audioMix = (s: GameSettings) => ({
+  ambient: s.ambientVolume,
+  master: s.masterVolume,
+  music: s.musicVolume,
+  sfx: s.sfxVolume,
+  ui: s.uiVolume,
+  voice: s.voiceVolume,
+});
 
-function audioMix(settings: GameSettings) {
-  return {
-    ambient: settings.ambientVolume,
-    master: settings.masterVolume,
-    music: settings.musicVolume,
-    sfx: settings.sfxVolume,
-    ui: settings.uiVolume,
-    voice: settings.voiceVolume,
-  };
-}
+const isFreshComputerMatch = (candidate: SavedMatch | null | undefined): candidate is SavedMatch =>
+  candidate?.config.mode === "computer" &&
+  candidate.revision === 0 &&
+  candidate.game.history.length === 0;
+
+const createBoundOnlineMatch = (bound: BoundOnlineMatchIdentity, rematchIndex: number) =>
+  createOnlineMatch({
+    mode: "online",
+    protocolVersion: ONLINE_MATCH_PROTOCOL_VERSION,
+    pairingId: bound.pairingId,
+    matchId: bound.matchId,
+    rematchIndex,
+    localPeerId: bound.localPeerId,
+    remotePeerId: bound.remotePeerId,
+    localSide: bound.localSide,
+    signalingRole: bound.signalingRole,
+  });
 
 export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
   const [animations] = useState(() => new AnimationRegistry());
@@ -167,7 +187,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
   const [match, setMatch] = useState<SavedMatch>(() => createLocalMatch());
   const [commandBusy, setCommandBusy] = useState(false);
   const [keyboardActive, setKeyboardActive] = useState(false);
-  const [keyboardSquare, setKeyboardSquare] = useState<Square>({ file: 4, rank: 0 });
+  const [keyboardSquare, setKeyboardSquare] = useState<Square>(DEFAULT_SQUARE);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState("准备开始本机双人对局。");
   const [onlineSession, setOnlineSession] = useState<OnlineMatchSession | null>(null);
@@ -229,6 +249,55 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
 
   const game = match.game;
 
+  const patchOnlineSetup = useCallback((busy: boolean, error?: string) => {
+    setOnlineSetup((current) => (current ? { ...current, busy, error } : current));
+  }, []);
+
+  const persistMatch = useCallback((nextMatch: SavedMatch): boolean => {
+    const storage = storageRef.current;
+    if (!storage) {
+      setStorageWarning("浏览器存储不可用，本局不会存档，刷新后会丢失。");
+      return false;
+    }
+    const result = saveGameSnapshot(storage, nextMatch);
+    if (!result.ok) setStorageWarning(result.warning);
+    return result.ok;
+  }, []);
+
+  const syncMatchRefs = useCallback(
+    (nextMatch: SavedMatch, persist: "persist" | "already-persisted" | "skip") => {
+      const resumable =
+        persist === "persist" ? persistMatch(nextMatch) : persist === "already-persisted";
+      matchRef.current = nextMatch;
+      gameRef.current = nextMatch.game;
+      runtime.synchronize(nextMatch);
+      setMatch(nextMatch);
+      if (persist !== "skip") setResumableMatch(resumable ? nextMatch : null);
+      return resumable;
+    },
+    [persistMatch, runtime],
+  );
+
+  const runOnlineAction = useCallback(
+    (
+      action: (session: OnlineMatchSession) => Promise<{ ok: boolean }>,
+      failureNotice: string,
+      missingNotice?: string,
+    ) => {
+      const session = onlineSessionRef.current;
+      if (!session) {
+        if (missingNotice) setNotice(missingNotice);
+        return;
+      }
+      void action(session).then((result) => {
+        if (!result.ok && mounted.current && onlineSessionRef.current === session) {
+          setNotice(failureNotice);
+        }
+      });
+    },
+    [],
+  );
+
   useEffect(() => {
     matchRef.current = match;
     gameRef.current = match.game;
@@ -259,7 +328,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       try {
         hasStoredSettings = Boolean(storage.getItem(GAME_SETTINGS_KEY));
       } catch {
-        // The load helpers already recover to safe defaults.
+        // loadGameSettings already recovers to safe defaults.
       }
       const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       setSettings(
@@ -305,11 +374,16 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
   );
 
   useEffect(() => {
-    const handleVisibility = () => opponent.setVisible(document.visibilityState !== "hidden");
+    const handleVisibility = () => {
+      const visible = document.visibilityState !== "hidden";
+      opponent.setVisible(visible);
+      void onlineSessionRef.current?.setVisible(visible);
+      if (!visible && matchRef.current.config.mode === "online") persistMatch(matchRef.current);
+    };
     document.addEventListener("visibilitychange", handleVisibility);
     handleVisibility();
     return () => document.removeEventListener("visibilitychange", handleVisibility);
-  }, [opponent]);
+  }, [onlineSession, opponent, persistMatch]);
 
   useEffect(() => {
     const unsubscribeCue = presentation.subscribeCue((cue) => {
@@ -351,46 +425,16 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
   useEffect(() => {
     if (phase !== "playing" || !focusBoardWhenReady.current) return;
     focusBoardWhenReady.current = false;
-    if (shouldAutoFocusKeyboardBoard()) keyboardControlRef.current?.focus();
-  }, [game, phase]);
-
-  const persistMatch = useCallback((nextMatch: SavedMatch): boolean => {
-    const storage = storageRef.current;
-    if (!storage) {
-      setStorageWarning("浏览器存储不可用，本局不会存档，刷新后会丢失。");
-      return false;
+    if (!window.matchMedia("(max-width: 680px) and (pointer: coarse)").matches) {
+      keyboardControlRef.current?.focus();
     }
-    const result = saveGameSnapshot(storage, nextMatch);
-    if (!result.ok) setStorageWarning(result.warning);
-    return result.ok;
-  }, []);
-
-  useEffect(() => {
-    const handleOnlineVisibility = () => {
-      const visible = document.visibilityState !== "hidden";
-      void onlineSessionRef.current?.setVisible(visible);
-      if (!visible && matchRef.current.config.mode === "online") {
-        persistMatch(matchRef.current);
-      }
-    };
-    document.addEventListener("visibilitychange", handleOnlineVisibility);
-    handleOnlineVisibility();
-    return () => document.removeEventListener("visibilitychange", handleOnlineVisibility);
-  }, [onlineSession, persistMatch]);
+  }, [game, phase]);
 
   const handleCommandCommit = useCallback(
     async (commit: CommandCommit) => {
       const nextMatch = commit.after;
       const actionEpoch = matchEpoch.current;
-      // Storage is attempted before React exposes the new state. Failure is
-      // recoverable: the in-memory SavedMatch remains authoritative and the UI
-      // is marked non-resumable through the warning.
-      const resumable = persistMatch(nextMatch);
-      matchRef.current = nextMatch;
-      gameRef.current = nextMatch.game;
-      runtime.synchronize(nextMatch);
-      setMatch(nextMatch);
-      setResumableMatch(resumable ? nextMatch : null);
+      syncMatchRefs(nextMatch, "persist");
       setSelectedPieceId(null);
       setUnsafeSavePresent(false);
       setNotice(eventAnnouncement(commit.events, nextMatch.game));
@@ -413,8 +457,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
           presentation.skip("game-replaced");
         }
         semanticAudio.begin(transition);
-        const visualAction = presentation.play(transition);
-        settledVisualAction = visualAction.then((result) => {
+        settledVisualAction = presentation.play(transition).then((result) => {
           semanticAudio.settle(
             transition.actionId,
             result.reason === "duplicate" ? "game-replaced" : result.reason,
@@ -439,23 +482,17 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         setNotice("动画未能播完，棋盘已直接更新到最新局面。");
       }
     },
-    [installLedger, persistMatch, presentation, runtime, semanticAudio],
+    [installLedger, presentation, semanticAudio, syncMatchRefs],
   );
 
   const handleOpponentFallback = useCallback(
     async (matchId: string, toTier: "lightweight-hard") => {
       const current = matchRef.current;
       if (current.config.mode !== "computer" || current.config.matchId !== matchId) return;
-      const fallback = setEffectiveOpponentTier(current, toTier);
-      const resumable = persistMatch(fallback);
-      matchRef.current = fallback;
-      gameRef.current = fallback.game;
-      runtime.synchronize(fallback);
-      setMatch(fallback);
-      setResumableMatch(resumable ? fallback : null);
+      syncMatchRefs(setEffectiveOpponentTier(current, toTier), "persist");
       if (mounted.current) setNotice("大师引擎不可用，本局已改用困难难度。");
     },
-    [persistMatch, runtime],
+    [syncMatchRefs],
   );
 
   useEffect(() => {
@@ -477,8 +514,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       source: "human" | "opponent" = "human",
       opponentGuard?: (current: SavedMatch) => boolean,
     ): Promise<CommandGateReceipt> => {
-      const current = matchRef.current;
-      if (source === "human" && !canIssueHumanCommand(current, command)) {
+      if (source === "human" && !canIssueHumanCommand(matchRef.current, command)) {
         audio.play("ui.invalid");
         setNotice(command.type === "undo" ? "人机对局不能悔棋。" : "现在轮到电脑，请等它落子。");
         return { status: "superseded", reason: "guard" };
@@ -497,9 +533,10 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       } else if (
         receipt.status === "superseded" &&
         receipt.reason === "busy" &&
-        source === "human"
+        source === "human" &&
+        mounted.current
       ) {
-        if (mounted.current) setNotice("上一步的动画还没播完，请稍候。");
+        setNotice("上一步的动画还没播完，请稍候。");
       }
       return receipt;
     },
@@ -516,14 +553,14 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       if (!isCurrentSession()) return { status: "superseded" };
       const holder: { token?: string; installed?: Promise<void> } = {};
       const gateReceipt = commandGate.execute(command, {
-        guard: (latest) => {
-          if (!isCurrentSession()) return false;
-          if (latest.config.mode !== "online" || latest.game.status.kind !== "playing")
-            return false;
-          if (command.expectedRevision !== latest.revision) return false;
-          if (command.type === "resign") return command.side === context.actorSide;
-          return command.type === "move" && latest.game.sideToMove === context.actorSide;
-        },
+        guard: (latest) =>
+          isCurrentSession() &&
+          latest.config.mode === "online" &&
+          latest.game.status.kind === "playing" &&
+          command.expectedRevision === latest.revision &&
+          (command.type === "resign"
+            ? command.side === context.actorSide
+            : command.type === "move" && latest.game.sideToMove === context.actorSide),
         beforeCommit: (commit) => {
           beforeCommandCommit(commit);
           holder.token = commit.token;
@@ -534,21 +571,20 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       const installed = holder.installed;
       if (!installed) {
         const receipt = await gateReceipt;
-        return { status: receipt.status === "committed" ? "committed" : receipt.status };
+        return { status: receipt.status };
       }
 
       return new Promise((resolve) => {
         let resolved = false;
-        void installed.then(() => {
+        const finish = (status: "committed" | "rejected" | "superseded") => {
           if (resolved) return;
           resolved = true;
-          resolve({ status: "committed" });
-        });
+          resolve({ status });
+        };
+        void installed.then(() => finish("committed"));
         void gateReceipt.then((receipt) => {
           if (receipt.status !== "committed" && holder.token) installLedger.cancel(holder.token);
-          if (resolved) return;
-          resolved = true;
-          resolve({ status: receipt.status === "committed" ? "committed" : receipt.status });
+          finish(receipt.status);
         });
       });
     },
@@ -564,22 +600,15 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       commandGate.invalidate();
       semanticAudio.cancelAll("game-replaced");
       presentation.skip("game-replaced");
-      const recovered: SavedMatch = {
-        config: current.config,
-        game: recoveredGame,
-        revision: recoveredGame.revision,
-      };
-      const resumable = persistMatch(recovered);
-      matchRef.current = recovered;
-      gameRef.current = recovered.game;
-      runtime.synchronize(recovered);
-      setMatch(recovered);
-      setResumableMatch(resumable ? recovered : null);
+      syncMatchRefs(
+        { config: current.config, game: recoveredGame, revision: recoveredGame.revision },
+        "persist",
+      );
       setSelectedPieceId(null);
       setNotice("已恢复到双方一致的棋局。");
       return true;
     },
-    [commandGate, persistMatch, presentation, runtime, semanticAudio],
+    [commandGate, presentation, semanticAudio, syncMatchRefs],
   );
 
   const installFreshMatch = useCallback(
@@ -589,25 +618,18 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       installLedger.invalidate();
       semanticAudio.cancelAll("match-reset");
       presentation.skip("match-reset");
-      // Persist the complete match config (including the die result) before any
-      // setup animation or playable state is exposed.
-      const resumable = alreadyPersisted || persistMatch(fresh);
+      const resumable = syncMatchRefs(fresh, alreadyPersisted ? "already-persisted" : "persist");
       matchEpoch.current += 1;
-      matchRef.current = fresh;
-      gameRef.current = fresh.game;
       phaseRef.current = nextPhase;
-      runtime.synchronize(fresh);
       focusBoardWhenReady.current = nextPhase === "playing";
-      setMatch(fresh);
-      setKeyboardSquare({ file: 4, rank: 0 });
+      setKeyboardSquare(DEFAULT_SQUARE);
       setSelectedPieceId(null);
       setUnsafeSavePresent(false);
       setConfirmation(null);
       setPhase(nextPhase);
-      setResumableMatch(resumable ? fresh : null);
       return resumable;
     },
-    [commandGate, installLedger, opponent, persistMatch, presentation, runtime, semanticAudio],
+    [commandGate, installLedger, opponent, presentation, semanticAudio, syncMatchRefs],
   );
 
   const replaceOnlineSession = useCallback(
@@ -660,34 +682,25 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
               config.remotePeerId !== bound.remotePeerId ||
               config.signalingRole !== bound.signalingRole ||
               config.localSide !== bound.localSide
-            )
+            ) {
               return false;
+            }
             installFreshMatch(resumeMatch, "menu");
             setViewSide(config.localSide);
             setNotice("已连上好友，正在核对双方的棋局。");
             return true;
           }
           if (bound.intent !== "new") return false;
-          const fresh = createOnlineMatch({
-            mode: "online",
-            protocolVersion: ONLINE_MATCH_PROTOCOL_VERSION,
-            pairingId: bound.pairingId,
-            matchId: bound.matchId,
-            rematchIndex: 0,
-            localPeerId: bound.localPeerId,
-            remotePeerId: bound.remotePeerId,
-            localSide: bound.localSide,
-            signalingRole: bound.signalingRole,
-          });
-          installFreshMatch(fresh, "menu");
+          installFreshMatch(createBoundOnlineMatch(bound, 0), "menu");
           setViewSide(bound.localSide);
-          setNotice(`已连接好友，你执${bound.localSide === "red" ? "红方" : "黑方"}。`);
+          setNotice(`已连接好友，你执${sideLabel(bound.localSide)}。`);
           return true;
         },
         commitCommand: (command, context) =>
           commitOnlineCommand(command, context, isCurrentSession),
-        installRecoveredGame: (game) => installRecoveredOnlineGame(game, isCurrentSession),
-        installRematch: async (identity, proposal) => {
+        installRecoveredGame: (recovered) =>
+          installRecoveredOnlineGame(recovered, isCurrentSession),
+        installRematch: async (bound, proposal) => {
           await commandGate.whenIdle();
           if (!isCurrentSession()) return false;
           const current = matchRef.current;
@@ -695,41 +708,32 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
             current.config.mode !== "online" ||
             current.game.status.kind !== "ended" ||
             current.revision !== proposal.terminalRevision ||
-            current.config.pairingId !== identity.pairingId ||
-            current.config.localPeerId !== identity.localPeerId ||
-            current.config.remotePeerId !== identity.remotePeerId ||
-            current.config.signalingRole !== identity.signalingRole ||
-            proposal.nextMatchId !== identity.matchId ||
+            current.config.pairingId !== bound.pairingId ||
+            current.config.localPeerId !== bound.localPeerId ||
+            current.config.remotePeerId !== bound.remotePeerId ||
+            current.config.signalingRole !== bound.signalingRole ||
+            proposal.nextMatchId !== bound.matchId ||
             proposal.nextRematchIndex !== current.config.rematchIndex + 1 ||
-            identity.localSide !==
-              onlineSideForRematch(proposal.nextRematchIndex, identity.signalingRole)
-          )
+            bound.localSide !== onlineSideForRematch(proposal.nextRematchIndex, bound.signalingRole)
+          ) {
             return false;
+          }
           const terminalHash = await fingerprintGame(current.game);
           if (
             !isCurrentSession() ||
             matchRef.current !== current ||
             terminalHash !== proposal.terminalHash
-          )
+          ) {
             return false;
-          const fresh = createOnlineMatch({
-            mode: "online",
-            protocolVersion: ONLINE_MATCH_PROTOCOL_VERSION,
-            pairingId: identity.pairingId,
-            matchId: identity.matchId,
-            rematchIndex: proposal.nextRematchIndex,
-            localPeerId: identity.localPeerId,
-            remotePeerId: identity.remotePeerId,
-            localSide: identity.localSide,
-            signalingRole: identity.signalingRole,
-          });
+          }
+          const fresh = createBoundOnlineMatch(bound, proposal.nextRematchIndex);
           if (!isCurrentSession()) return false;
           const resumable = installFreshMatch(fresh, "menu");
-          setViewSide(identity.localSide);
+          setViewSide(bound.localSide);
           setNotice(
-            resumable
-              ? `再来一局已创建，你执${identity.localSide === "red" ? "红方" : "黑方"}；请双方重新准备。`
-              : `再来一局已创建，你执${identity.localSide === "red" ? "红方" : "黑方"}；本局刷新后无法恢复，请双方重新准备。`,
+            `再来一局已创建，你执${sideLabel(bound.localSide)}；${
+              resumable ? "请双方重新准备。" : "本局刷新后无法恢复，请双方重新准备。"
+            }`,
           );
           return true;
         },
@@ -786,24 +790,25 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         session = await pendingSession;
         replaceOnlineSession(session);
         await session.createOffer();
-        if (onlineSessionGeneration.current !== generation || onlineSessionRef.current !== session)
+        if (
+          onlineSessionGeneration.current !== generation ||
+          onlineSessionRef.current !== session
+        ) {
           return;
-        setOnlineSetup((current) =>
-          current ? { ...current, busy: false, error: undefined } : current,
-        );
+        }
+        patchOnlineSetup(false);
         setNotice("邀请已生成，请发给好友，并等待对方的回复。");
       } catch {
         if (
           onlineSessionGeneration.current !== generation ||
           (session && onlineSessionRef.current !== session)
-        )
+        ) {
           return;
-        setOnlineSetup((current) =>
-          current ? { ...current, busy: false, error: "无法生成邀请，请关闭后重试。" } : current,
-        );
+        }
+        patchOnlineSetup(false, "无法生成邀请，请关闭后重试。");
       }
     },
-    [createBrowserOnlineSession, replaceOnlineSession],
+    [createBrowserOnlineSession, patchOnlineSetup, replaceOnlineSession],
   );
 
   const handleOnlineSignal = useCallback(
@@ -815,6 +820,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       let generation = onlineSessionGeneration.current;
       try {
         if (setup.role === "guest" && !session) {
+          const { decodeSignalingMessageV1 } = await import("../../lib/xiangqi/online/signaling");
           const decoded = decodeSignalingMessageV1(signal, "offer");
           if (
             !decoded.ok ||
@@ -832,20 +838,23 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
               offer.matchId !== resumedConfig.matchId ||
               offer.hostPeerId !== resumedConfig.remotePeerId ||
               resumedConfig.signalingRole !== "guest")
-          )
+          ) {
             throw new Error("resume-identity-mismatch");
-          const identity: OnlineMatchSessionIdentity = {
-            role: "guest",
-            sessionId: offer.sessionId,
-            pairingId: offer.pairingId,
-            matchId: offer.matchId,
-            localPeerId: resumedConfig?.localPeerId ?? randomOnlineId("peer"),
-            remotePeerId: offer.hostPeerId,
-            intent: offer.intent,
-            localSide: resumedConfig?.localSide ?? onlineSideForRematch(0, "guest"),
-            rematchIndex: resumedConfig?.rematchIndex ?? 0,
-          };
-          const pendingSession = createBrowserOnlineSession(identity, setup.resumeMatch);
+          }
+          const pendingSession = createBrowserOnlineSession(
+            {
+              role: "guest",
+              sessionId: offer.sessionId,
+              pairingId: offer.pairingId,
+              matchId: offer.matchId,
+              localPeerId: resumedConfig?.localPeerId ?? randomOnlineId("peer"),
+              remotePeerId: offer.hostPeerId,
+              intent: offer.intent,
+              localSide: resumedConfig?.localSide ?? onlineSideForRematch(0, "guest"),
+              rematchIndex: resumedConfig?.rematchIndex ?? 0,
+            },
+            setup.resumeMatch,
+          );
           generation = onlineSessionGeneration.current;
           session = await pendingSession;
           replaceOnlineSession(session);
@@ -860,47 +869,30 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
           if (onlineSessionRef.current !== session) return false;
           setNotice("已收到回复，正在连接好友。");
         }
-        setOnlineSetup((current) =>
-          current ? { ...current, busy: false, error: undefined } : current,
-        );
+        patchOnlineSetup(false);
         return true;
       } catch {
         if (
           onlineSessionGeneration.current !== generation ||
           (session && onlineSessionRef.current !== session)
-        )
+        ) {
           return false;
-        setOnlineSetup((current) =>
-          current
-            ? {
-                ...current,
-                busy: false,
-                error: "这段文本无效、已过期，或不属于当前棋局，请重新配对。",
-              }
-            : current,
-        );
+        }
+        patchOnlineSetup(false, "这段文本无效、已过期，或不属于当前棋局，请重新配对。");
         return false;
       }
     },
-    [createBrowserOnlineSession, onlineSetup, replaceOnlineSession],
+    [createBrowserOnlineSession, onlineSetup, patchOnlineSetup, replaceOnlineSession],
   );
 
   const handleOnlineReady = useCallback(async () => {
     const session = onlineSessionRef.current;
     if (!session || onlineSetup?.busy) return;
-    setOnlineSetup((current) => (current ? { ...current, busy: true, error: undefined } : current));
+    patchOnlineSetup(true);
     const result = await session.setLocalReady();
     if (onlineSessionRef.current !== session) return;
-    setOnlineSetup((current) =>
-      current
-        ? {
-            ...current,
-            busy: false,
-            error: result.ok ? undefined : "现在还不能准备，请等连接和棋局核对完成。",
-          }
-        : current,
-    );
-  }, [onlineSetup?.busy]);
+    patchOnlineSetup(false, result.ok ? undefined : "现在还不能准备，请等连接和棋局核对完成。");
+  }, [onlineSetup?.busy, patchOnlineSetup]);
 
   const cancelOnlinePairing = useCallback(() => {
     replaceOnlineSession(null);
@@ -915,24 +907,22 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
     if (
       (coordinatorPhase !== "playable" && coordinatorPhase !== "terminal") ||
       phaseRef.current === "playing"
-    )
+    ) {
       return;
+    }
     phaseRef.current = "playing";
     focusBoardWhenReady.current = coordinatorPhase === "playable";
     setPhase("playing");
-    setOnlineSetup((current) =>
-      current ? { ...current, busy: false, error: undefined } : current,
-    );
+    patchOnlineSetup(false);
     setNotice(
       coordinatorPhase === "terminal"
         ? formatGameOutcome(matchRef.current.game)
         : "双方已准备，红方先行。",
     );
-  }, [onlineSnapshot?.coordinator?.phase]);
+  }, [onlineSnapshot?.coordinator?.phase, patchOnlineSetup]);
 
   const startLocalGame = useCallback(() => {
-    const fresh = createLocalMatch();
-    installFreshMatch(fresh, "playing");
+    installFreshMatch(createLocalMatch(), "playing");
     setAnimateDieMatchId(null);
     setViewSide("red");
     setNotice("本机双人新局开始，红方先行。");
@@ -945,36 +935,24 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       if (fresh.config.mode !== "computer") return;
       setViewSide(fresh.config.humanSide);
       setAnimateDieMatchId(fresh.config.matchId);
-      setNotice(
-        `掷出 ${fresh.config.dieResult}，你执${fresh.config.humanSide === "red" ? "红方" : "黑方"}。`,
-      );
+      setNotice(`掷出 ${fresh.config.dieResult}，你执${sideLabel(fresh.config.humanSide)}。`);
     },
     [installFreshMatch],
   );
 
   const startPreparedComputerGame = useCallback(() => {
-    const current =
-      matchRef.current.config.mode === "computer"
-        ? matchRef.current
-        : resumableMatch?.config.mode === "computer"
-          ? resumableMatch
-          : null;
-    if (
-      !current ||
-      current.config.mode !== "computer" ||
-      current.game.revision !== 0 ||
-      current.game.history.length !== 0
-    )
-      return;
+    const current = isFreshComputerMatch(matchRef.current)
+      ? matchRef.current
+      : isFreshComputerMatch(resumableMatch)
+        ? resumableMatch
+        : null;
+    if (!current || current.config.mode !== "computer") return;
     opponent.invalidate();
     commandGate.invalidate();
     matchEpoch.current += 1;
-    matchRef.current = current;
-    gameRef.current = current.game;
     phaseRef.current = "playing";
-    runtime.synchronize(current);
+    syncMatchRefs(current, "skip");
     focusBoardWhenReady.current = true;
-    setMatch(current);
     setSelectedPieceId(null);
     setPhase("playing");
     setViewSide(current.config.humanSide);
@@ -984,7 +962,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         ? "你执红方，轮到你先行。"
         : "你执黑方，电脑将以红方先行。",
     );
-  }, [commandGate, opponent, resumableMatch, runtime]);
+  }, [commandGate, opponent, resumableMatch, syncMatchRefs]);
 
   const activatedMatchId = useRef<string | null>(null);
   const requestedOpponentTurn = useRef<string | null>(null);
@@ -995,24 +973,19 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       if (current.config.mode !== "computer") opponent.deactivate();
       return;
     }
-    if (activatedMatchId.current === current.config.matchId) return;
-    activatedMatchId.current = current.config.matchId;
-    const matchId = current.config.matchId;
-    void opponent
-      .activateMatch({
-        matchId,
-        seed: current.config.seed,
-        tier: current.config.effectiveTier,
-      })
-      .then(() => {
-        const latest = matchRef.current;
-        if (
-          latest.config.mode === "computer" &&
-          latest.config.matchId === matchId &&
-          latest.game.status.kind === "ended"
-        )
-          opponent.setTerminal();
-      });
+    const { matchId, seed, effectiveTier } = current.config;
+    if (activatedMatchId.current === matchId) return;
+    activatedMatchId.current = matchId;
+    void opponent.activateMatch({ matchId, seed, tier: effectiveTier }).then(() => {
+      const latest = matchRef.current;
+      if (
+        latest.config.mode === "computer" &&
+        latest.config.matchId === matchId &&
+        latest.game.status.kind === "ended"
+      ) {
+        opponent.setTerminal();
+      }
+    });
   }, [match.config, opponent, phase]);
 
   useEffect(() => {
@@ -1024,12 +997,12 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         opponentSnapshot.generation,
         requestedOpponentTurn.current,
       )
-    )
+    ) {
       return;
-    const config = match.config;
-    if (config.mode !== "computer") return;
+    }
+    const { config } = match;
     const tier = opponentSnapshot.effectiveTier;
-    if (!tier) return;
+    if (config.mode !== "computer" || !tier) return;
     const requestKey = opponentTurnRequestKey(match, opponentSnapshot.generation);
     if (!requestKey || requestedOpponentTurn.current === requestKey) return;
     requestedOpponentTurn.current = requestKey;
@@ -1090,10 +1063,9 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         return;
       }
       const latest = matchRef.current;
-      const matchId = latest.config.mode === "computer" ? latest.config.matchId : "local";
       await opponent.commitPending(
         {
-          matchId,
+          matchId: latest.config.mode === "computer" ? latest.config.matchId : "local",
           positionRevision: latest.revision,
           positionFingerprint,
           sideToMove: latest.game.sideToMove,
@@ -1116,37 +1088,16 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
     }
   }, [audio]);
 
-  const handleStart = () => {
+  const launchNewGame = (target: NewGameTarget) => {
     void unlockAudio();
+    if (target.mode === "online" && !ONLINE_RUNTIME_CONFIG.enabled) return;
     if (resumableMatch || unsafeSavePresent) {
-      setConfirmation({ kind: "new-game", target: { mode: "local" } });
+      setConfirmation({ kind: "new-game", target });
       return;
     }
-    startLocalGame();
-  };
-
-  const handleRollComputer = (difficulty: ComputerDifficulty) => {
-    void unlockAudio();
-    if (resumableMatch || unsafeSavePresent) {
-      setConfirmation({ kind: "new-game", target: { mode: "computer", difficulty } });
-      return;
-    }
-    prepareComputerGame(difficulty);
-  };
-
-  const handleStartOnline = async (role: "host" | "guest") => {
-    void unlockAudio();
-    if (!ONLINE_RUNTIME_CONFIG.enabled) return;
-    if (resumableMatch || unsafeSavePresent) {
-      setConfirmation({ kind: "new-game", target: { mode: "online", role } });
-      return;
-    }
-    await beginOnlinePairing(role, "new", null);
-  };
-
-  const handleConfirmComputer = () => {
-    void unlockAudio();
-    startPreparedComputerGame();
+    if (target.mode === "local") startLocalGame();
+    else if (target.mode === "computer") prepareComputerGame(target.difficulty);
+    else void beginOnlinePairing(target.role, "new", null);
   };
 
   const handleContinue = async () => {
@@ -1158,10 +1109,9 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         setNotice("好友直连目前未启用；存档仍然保留，启用后可以重新配对。");
         return;
       }
-      const saved = resumableMatch;
-      installFreshMatch(saved, "menu");
+      installFreshMatch(resumableMatch, "menu");
       setViewSide(resumableConfig.localSide);
-      await beginOnlinePairing(resumableConfig.signalingRole, "resume", saved);
+      await beginOnlinePairing(resumableConfig.signalingRole, "resume", resumableMatch);
       return;
     }
     opponent.invalidate();
@@ -1169,29 +1119,22 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
     semanticAudio.cancelAll("game-replaced");
     presentation.skip("game-replaced");
     matchEpoch.current += 1;
-    matchRef.current = resumableMatch;
-    gameRef.current = resumableMatch.game;
     phaseRef.current = "playing";
-    runtime.synchronize(resumableMatch);
+    syncMatchRefs(resumableMatch, "skip");
     focusBoardWhenReady.current = true;
-    setMatch(resumableMatch);
-    if (resumableMatch.config.mode === "computer") {
-      setViewSide(resumableMatch.config.humanSide);
-    }
+    if (resumableConfig.mode === "computer") setViewSide(resumableConfig.humanSide);
     setKeyboardSquare(
       resumableMatch.game.lastAction?.kind === "move"
         ? resumableMatch.game.lastAction.move.to
-        : { file: 4, rank: 0 },
+        : DEFAULT_SQUARE,
     );
     setPhase("playing");
     setSelectedPieceId(null);
     setNotice(
       resumableMatch.game.status.kind === "ended"
         ? formatGameOutcome(resumableMatch.game)
-        : `${resumableMatch.game.sideToMove === "red" ? "红方" : "黑方"}继续行动。`,
+        : `${sideLabel(resumableMatch.game.sideToMove)}继续行动。`,
     );
-    // Local ended saves retain the existing single-step undo behavior. A
-    // computer save never makes undo reachable through the command policy.
   };
 
   const computerOwnsTurn = isComputerTurn(match);
@@ -1216,33 +1159,25 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
     const decision = resolveBoardClick(game, selection, square);
     if (decision.kind === "move") {
       if (matchRef.current.config.mode === "online") {
-        const session = onlineSessionRef.current;
-        if (!session) {
-          setNotice("好友直连尚未就绪，请重新配对。");
-          return;
-        }
-        void session.submitLocalMove(decision.command).then((result) => {
-          if (!result.ok && mounted.current && onlineSessionRef.current === session)
-            setNotice("这步棋没有发出，请等连接和棋局就绪后再试。");
-        });
+        runOnlineAction(
+          (session) => session.submitLocalMove(decision.command),
+          "这步棋没有发出，请等连接和棋局就绪后再试。",
+          "好友直连尚未就绪，请重新配对。",
+        );
       } else {
         void applyCommand(decision.command);
       }
     } else {
       audio.play(
-        decision.selection.pieceId
+        decision.selection.pieceId || decision.announcement === "已取消选择。"
           ? "ui.select"
-          : decision.announcement === "已取消选择。"
-            ? "ui.select"
-            : "ui.invalid",
+          : "ui.invalid",
       );
       setSelectedPieceId(decision.selection.pieceId);
       setNotice(decision.announcement);
     }
   };
 
-  // The scene gets one stable handler and one memoized layer element, so HUD,
-  // notice and opponent updates here do not re-render the board or its pieces.
   const squarePressRef = useRef(handleSquarePress);
   useLayoutEffect(() => {
     squarePressRef.current = handleSquarePress;
@@ -1320,7 +1255,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
     confirmation?.kind === "resign"
       ? {
           title: "确认认输？",
-          description: `${confirmation.side === "red" ? "红方" : "黑方"}认输后立即判负，且不能悔棋。`,
+          description: `${sideLabel(confirmation.side)}认输后立即判负，且不能悔棋。`,
           label: "确认认输",
         }
       : confirmation?.kind === "restart"
@@ -1343,8 +1278,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
   const handleConfirm = () => {
     if (!confirmation) return;
     if (confirmation.kind === "resign") {
-      const expectedRevision = confirmation.revision;
-      const resigningSide = confirmation.side;
+      const { revision: expectedRevision, side: resigningSide } = confirmation;
       setConfirmation(null);
       const current = matchRef.current;
       if (current.config.mode === "online") {
@@ -1352,16 +1286,11 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
           setNotice("棋局刚刚有变化，请重新确认是否认输。");
           return;
         }
-        const session = onlineSessionRef.current;
-        if (!session) {
-          setNotice("好友直连已关闭，请返回菜单重新配对。");
-          return;
-        }
-        void session.submitLocalResign().then((result) => {
-          if (!result.ok && mounted.current && onlineSessionRef.current === session) {
-            setNotice("认输暂时发不出去，请等连接恢复或重新配对。");
-          }
-        });
+        runOnlineAction(
+          (session) => session.submitLocalResign(),
+          "认输暂时发不出去，请等连接恢复或重新配对。",
+          "好友直连已关闭，请返回菜单重新配对。",
+        );
       } else {
         void applyCommand({ type: "resign", expectedRevision });
       }
@@ -1391,14 +1320,14 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
   const boardStatus =
     game.status.kind === "ended"
       ? formatGameOutcome(game)
-      : `${game.sideToMove === "red" ? "红方" : "黑方"}行动${game.status.check ? " · 将军" : ""}`;
+      : `${sideLabel(game.sideToMove)}行动${game.status.check ? " · 将军" : ""}`;
   const preparedComputerMatch =
     phase === "menu"
-      ? match.config.mode === "computer" && match.revision === 0 && match.game.history.length === 0
-        ? match.config
-        : resumableMatch?.config.mode === "computer" &&
-            resumableMatch.revision === 0 &&
-            resumableMatch.game.history.length === 0
+      ? isFreshComputerMatch(match)
+        ? match.config.mode === "computer"
+          ? match.config
+          : null
+        : isFreshComputerMatch(resumableMatch) && resumableMatch.config.mode === "computer"
           ? resumableMatch.config
           : null
       : null;
@@ -1418,6 +1347,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
         }
       : undefined,
   );
+  const undoLastMove = () => void applyCommand({ type: "undo", expectedRevision: game.revision });
 
   return (
     <div
@@ -1438,12 +1368,8 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
       <div inert={confirmation ? true : undefined} aria-hidden={confirmation ? true : undefined}>
         {loading ? (
           <GameInitializationShell
-            onContinue={() => {
-              void handleContinue();
-            }}
-            onStart={() => {
-              void handleStart();
-            }}
+            onContinue={() => void handleContinue()}
+            onStart={() => launchNewGame({ mode: "local" })}
           />
         ) : (
           <BoardViewer
@@ -1453,15 +1379,17 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
             overlay={
               phase === "menu" ? (
                 onlineSetup ? (
-                  <SignalingWizard
-                    busy={onlineSetup.busy}
-                    error={onlineSetup.error}
-                    role={onlineSetup.role}
-                    snapshot={onlineSnapshot}
-                    onCancel={cancelOnlinePairing}
-                    onReady={handleOnlineReady}
-                    onSubmitSignal={handleOnlineSignal}
-                  />
+                  <Suspense fallback={null}>
+                    <SignalingWizard
+                      busy={onlineSetup.busy}
+                      error={onlineSetup.error}
+                      role={onlineSetup.role}
+                      snapshot={onlineSnapshot}
+                      onCancel={cancelOnlinePairing}
+                      onReady={handleOnlineReady}
+                      onSubmitSignal={handleOnlineSignal}
+                    />
+                  </Suspense>
                 ) : (
                   <GameMenu
                     animateMatchId={animateDieMatchId}
@@ -1469,23 +1397,14 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
                     key={preparedComputerMatch?.matchId ?? "new-match-menu"}
                     loading={false}
                     onConfirmComputer={() => {
-                      void handleConfirmComputer();
+                      void unlockAudio();
+                      startPreparedComputerGame();
                     }}
-                    onContinue={() => {
-                      void handleContinue();
-                    }}
-                    onCreateOnline={() => {
-                      void handleStartOnline("host");
-                    }}
-                    onJoinOnline={() => {
-                      void handleStartOnline("guest");
-                    }}
-                    onRollComputer={(difficulty) => {
-                      void handleRollComputer(difficulty);
-                    }}
-                    onStart={() => {
-                      void handleStart();
-                    }}
+                    onContinue={() => void handleContinue()}
+                    onCreateOnline={() => launchNewGame({ mode: "online", role: "host" })}
+                    onJoinOnline={() => launchNewGame({ mode: "online", role: "guest" })}
+                    onRollComputer={(difficulty) => launchNewGame({ mode: "computer", difficulty })}
+                    onStart={() => launchNewGame({ mode: "local" })}
                     onlineEnabled={ONLINE_RUNTIME_CONFIG.enabled}
                     preparedComputerMatch={preparedComputerMatch}
                     reducedMotion={settings.reducedMotion}
@@ -1499,19 +1418,17 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
                     game={game}
                     onlineStatus={
                       onlineSnapshot ? (
-                        <OnlineStatusCard
-                          snapshot={onlineSnapshot}
-                          onReconnect={cancelOnlinePairing}
-                        />
+                        <Suspense fallback={null}>
+                          <OnlineStatusCard
+                            snapshot={onlineSnapshot}
+                            onReconnect={cancelOnlinePairing}
+                          />
+                        </Suspense>
                       ) : undefined
                     }
                     opponent={
                       match.config.mode === "computer"
-                        ? {
-                            config: match.config,
-                            computerOwnsTurn,
-                            snapshot: opponentSnapshot,
-                          }
+                        ? { config: match.config, computerOwnsTurn, snapshot: opponentSnapshot }
                         : undefined
                     }
                     onResign={() => {
@@ -1521,33 +1438,29 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
                           revision: game.revision,
                           side: match.config.localSide,
                         });
-                        return;
-                      }
-                      if (
+                      } else if (
                         match.config.mode === "computer" &&
                         game.sideToMove !== match.config.humanSide
                       ) {
                         setNotice("只能在你的回合认输。");
-                        return;
+                      } else {
+                        setConfirmation({
+                          kind: "resign",
+                          revision: game.revision,
+                          side: game.sideToMove,
+                        });
                       }
-                      setConfirmation({
-                        kind: "resign",
-                        revision: game.revision,
-                        side: game.sideToMove,
-                      });
                     }}
                     onRestart={() =>
                       match.config.mode === "online"
                         ? cancelOnlinePairing()
                         : setConfirmation({ kind: "restart" })
                     }
-                    onUndo={() => {
-                      void applyCommand({ type: "undo", expectedRevision: game.revision });
-                    }}
+                    onUndo={undoLastMove}
                     onSettingsChange={handleSettingsChange}
-                    onVolumePreview={(key, value) => {
-                      audio.setMix(audioMix({ ...settingsRef.current, [key]: value }));
-                    }}
+                    onVolumePreview={(key, value) =>
+                      audio.setMix(audioMix({ ...settingsRef.current, [key]: value }))
+                    }
                     onSkip={() => presentation.skip("user-skip")}
                     permissions={hudPermissions}
                     presentationBusy={commandBusy}
@@ -1581,9 +1494,7 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
                           ? undefined
                           : () => setConfirmation({ kind: "restart" })
                       }
-                      onUndo={() => {
-                        void applyCommand({ type: "undo", expectedRevision: game.revision });
-                      }}
+                      onUndo={undoLastMove}
                       onlineRematch={
                         match.config.mode === "online" && onlineSnapshot?.coordinator
                           ? {
@@ -1592,54 +1503,26 @@ export function XiangqiGame({ onAction }: { onAction?: GameActionHandler }) {
                                 onlineSnapshot.peer.phase === "open" &&
                                 onlineSnapshot.coordinator.phase === "terminal",
                               status: onlineSnapshot.coordinator.rematch.status,
-                              onRequest: () => {
-                                const session = onlineSessionRef.current;
-                                void session?.requestRematch().then((result) => {
-                                  if (
-                                    !result.ok &&
-                                    mounted.current &&
-                                    onlineSessionRef.current === session
-                                  ) {
-                                    setNotice("暂时无法邀请再来一局，请检查连接状态。");
-                                  }
-                                });
-                              },
-                              onAccept: () => {
-                                const session = onlineSessionRef.current;
-                                void session?.acceptRematch().then((result) => {
-                                  if (
-                                    !result.ok &&
-                                    mounted.current &&
-                                    onlineSessionRef.current === session
-                                  ) {
-                                    setNotice("未能接受重开邀请，请重新配对。");
-                                  }
-                                });
-                              },
-                              onDecline: () => {
-                                const session = onlineSessionRef.current;
-                                void session?.declineRematch().then((result) => {
-                                  if (
-                                    !result.ok &&
-                                    mounted.current &&
-                                    onlineSessionRef.current === session
-                                  ) {
-                                    setNotice("未能发送拒绝响应，请检查连接状态。");
-                                  }
-                                });
-                              },
-                              onCancel: () => {
-                                const session = onlineSessionRef.current;
-                                void session?.cancelRematch().then((result) => {
-                                  if (
-                                    !result.ok &&
-                                    mounted.current &&
-                                    onlineSessionRef.current === session
-                                  ) {
-                                    setNotice("未能取消邀请，请检查连接状态。");
-                                  }
-                                });
-                              },
+                              onRequest: () =>
+                                runOnlineAction(
+                                  (s) => s.requestRematch(),
+                                  "暂时无法邀请再来一局，请检查连接状态。",
+                                ),
+                              onAccept: () =>
+                                runOnlineAction(
+                                  (s) => s.acceptRematch(),
+                                  "未能接受重开邀请，请重新配对。",
+                                ),
+                              onDecline: () =>
+                                runOnlineAction(
+                                  (s) => s.declineRematch(),
+                                  "未能发送拒绝响应，请检查连接状态。",
+                                ),
+                              onCancel: () =>
+                                runOnlineAction(
+                                  (s) => s.cancelRematch(),
+                                  "未能取消邀请，请检查连接状态。",
+                                ),
                               onReconnect: cancelOnlinePairing,
                             }
                           : undefined

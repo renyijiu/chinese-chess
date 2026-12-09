@@ -15,7 +15,6 @@ export type MusicElement = Pick<
   | "removeAttribute"
 >;
 
-// A 10 ms silent WAV primes media playback during the same gesture as Web Audio.
 const SILENCE =
   "data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -29,19 +28,21 @@ export class StreamingMusic {
   private playbackWanted = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pendingLoad: ((error: Error) => void) | null = null;
+  private readonly listeners: readonly (readonly [string, () => void])[];
 
   constructor(
     readonly element: MusicElement,
     private readonly onFailure: () => void,
   ) {
+    this.listeners = [
+      ["timeupdate", this.updateLoop],
+      ["seeked", this.updateLoop],
+      ["ended", this.handleEnded],
+      ["error", this.handleError],
+    ];
     element.preload = "auto";
-    element.addEventListener("timeupdate", this.updateLoop);
-    element.addEventListener("seeked", this.updateLoop);
-    element.addEventListener("ended", this.handleEnded);
-    element.addEventListener("error", this.handleError);
+    for (const [type, handler] of this.listeners) element.addEventListener(type, handler);
     element.src = SILENCE;
-    // Media prepares the output device asynchronously before Web Audio opens it.
-    // A failed or stalled optional primer must not prevent Web Audio fallback.
     this.primed = new Promise<void>((resolve) => {
       const timeout = setTimeout(() => this.finishPriming?.(), 1_000);
       this.finishPriming = () => {
@@ -77,7 +78,7 @@ export class StreamingMusic {
       };
       const aborted = () => failed(new Error("Music loading aborted"));
       const loaded = () => {
-        const duration = this.element.duration;
+        const { duration } = this.element;
         if (
           !Number.isFinite(duration) ||
           Math.abs(duration - asset.durationSeconds) > 0.25 ||
@@ -122,10 +123,7 @@ export class StreamingMusic {
     this.finishPriming?.();
     this.pendingLoad?.(new Error("Music disposed"));
     this.pause();
-    this.element.removeEventListener("timeupdate", this.updateLoop);
-    this.element.removeEventListener("seeked", this.updateLoop);
-    this.element.removeEventListener("ended", this.handleEnded);
-    this.element.removeEventListener("error", this.handleError);
+    for (const [type, handler] of this.listeners) this.element.removeEventListener(type, handler);
     this.element.removeAttribute("src");
     this.element.load();
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
